@@ -68,6 +68,74 @@ class ResourceTests(unittest.TestCase):
         result = self.run_cli(build(self.root, SAMPLE, {"samplekit/hello.txt": "hi"}), 0)
         self.assertEqual(result["checked"], 1)
 
+    def test_name_anchor_with_spaces(self):
+        code = SAMPLE.replace("__package__", "__name__").replace("hello", "two words")
+        report = self.run_cli(build(self.root, code), 1)
+        self.assertEqual(report["findings"][0]["target"], "samplekit/two words.txt")
+        self.run_cli(build(self.root, code, {"samplekit/two words.txt": ""}), 0)
+
+    def test_caller_module_and_named_anchor(self):
+        code = """from importlib.resources import files
+files().joinpath("one").read_bytes()
+files(anchor=__name__).joinpath("two").read_bytes()
+files("samplekit.tools.reader").joinpath("three").read_bytes()
+files(package="samplekit").joinpath("four").read_bytes()
+"""
+        report = inspect_wheel(build(self.root, "", {"samplekit/tools/reader.py": code}))
+        self.assertEqual(sorted(r["target"] for r in report["findings"]), [
+            "samplekit/four", "samplekit/tools/one", "samplekit/tools/three",
+            "samplekit/tools/two"])
+
+    def test_top_level_module(self):
+        code = """from importlib.resources import files
+files("reader").joinpath("table.csv").read_text()
+files().joinpath("table.csv").read_text()
+"""
+        result = inspect_wheel(build(self.root, "", {"reader.py": code, "table.csv": ""}))
+        self.assertEqual((result["checked"], result["findings"]), (2, []))
+
+    def test_package_before_module(self):
+        code = SAMPLE.replace("__package__", "'samplekit.reader'")
+        files = {"samplekit/reader.py": "", "samplekit/reader/__init__.py": "",
+                 "samplekit/reader/hello.txt": ""}
+        result = inspect_wheel(build(self.root, code, files))
+        self.assertEqual((result["checked"], result["findings"]), (1, []))
+
+    def test_unresolved_anchors(self):
+        code = """from importlib.resources import files
+files(**opts).joinpath("data").read_bytes()
+files("outside.module").joinpath("data").read_bytes()
+files(name).joinpath("data").read_bytes()
+files(*args).joinpath("data").read_bytes()
+"""
+        result = inspect_wheel(build(self.root, code))
+        self.assertEqual((result["checked"], result["unresolved"]), (0, 4))
+
+    def test_path_open(self):
+        code = """from importlib_resources import files
+from pathlib import Path
+path = files(__name__).joinpath("hello.txt")
+path.open(encoding="utf8")
+path.open("rb")
+Path(__file__).with_name("hello.txt").open(mode="rt")
+"""
+        report = inspect_wheel(build(self.root, code, {"samplekit/Hello.txt": ""}))
+        self.assertEqual(report["checked"], 3)
+        self.assertEqual([r["rule"] for r in report["findings"]], ["case"] * 3)
+
+    def test_path_open_modes(self):
+        code = """from pathlib import Path
+path = Path(__file__).with_name("generated")
+path.open("wb")
+path.open(mode="a")
+path.open(mode)
+path.open(**kwargs)
+open(path, **kwargs)
+archive.open("data")
+"""
+        result = inspect_wheel(build(self.root, code))
+        self.assertEqual((result["checked"], result["unresolved"]), (0, 3))
+
     def test_relocated(self):
         for lib in ("purelib", "platlib"):
             path = f"samplekit-1.0.data/{lib}/samplekit/hello.txt"

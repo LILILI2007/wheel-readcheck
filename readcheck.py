@@ -10,6 +10,7 @@ from collections import namedtuple
 
 
 Read = namedtuple("Read", "line target directory", defaults=(False,))
+Layout = namedtuple("Layout", "roots members")
 
 
 def canonical(name):
@@ -33,9 +34,32 @@ def symbol(node, aliases):
     return ""
 
 
-def resolve(node, source, aliases, packages, bindings):
+def files_root(call, source, layout):
+    """Map a resources.files anchor to its directory in an installed wheel."""
+    if not call.args and not call.keywords:
+        return posixpath.dirname(source)
+    if len(call.args) + len(call.keywords) != 1:
+        return None
+    if call.args:
+        anchor = call.args[0]
+    elif call.keywords[0].arg in ("anchor", "package"):
+        anchor = call.keywords[0].value
+    else:
+        return None
+    if isinstance(anchor, ast.Name) and anchor.id in ("__package__", "__name__"):
+        return posixpath.dirname(source)
+    name = literal(anchor)
+    if not name or not all(part.isidentifier() for part in name.split(".")):
+        return None
+    path = name.replace(".", "/")
+    if path + ".py" in layout.members and path + "/__init__.py" not in layout.members:
+        return posixpath.dirname(path)
+    return path if name.split(".")[0] in layout.roots else None
+
+
+def resolve(node, source, aliases, layout, bindings):
     def path(expr):
-        return resolve(expr, source, aliases, packages, bindings)
+        return resolve(expr, source, aliases, layout, bindings)
 
     if isinstance(node, ast.Name):
         return bindings.get(node)
@@ -45,21 +69,18 @@ def resolve(node, source, aliases, packages, bindings):
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
         base = path(node.left)
         parts = [literal(node.right)]
-    elif isinstance(node, ast.Call) and not node.keywords:
+    elif isinstance(node, ast.Call):
         name = symbol(node.func, aliases)
+        if name == "importlib.resources.files":
+            return files_root(node, source, layout)
+        if node.keywords:
+            return None
         if name in ("pathlib.Path", "os.path.dirname", "os.path.abspath") and len(node.args) == 1:
             arg = node.args[0]
             base = source if isinstance(arg, ast.Name) and arg.id == "__file__" else path(arg)
             if name == "os.path.dirname":
                 return posixpath.dirname(base) if base else None
             return base
-        if name == "importlib.resources.files" and len(node.args) == 1:
-            arg = node.args[0]
-            if isinstance(arg, ast.Name) and arg.id == "__package__":
-                return posixpath.dirname(source)
-            package = literal(arg)
-            if package and package.split(".")[0] in packages:
-                return package.replace(".", "/")
         if name == "os.path.join" and node.args:
             base = path(node.args[0])
             if len(node.args) == 1:
@@ -85,7 +106,7 @@ def resolve(node, source, aliases, packages, bindings):
     return None if result == ".." or result.startswith("../") else result
 
 
-def local_paths(tree, source, aliases, packages):
+def local_paths(tree, source, aliases, layout):
     """Record path values by use site. Never merge different suites or scopes."""
     bindings = {}
     for parent in ast.walk(tree):
@@ -125,7 +146,7 @@ def local_paths(tree, source, aliases, packages):
                             bindings[n] = known[n.id]
                 if target is not None:
                     known.pop(target.id, None)
-                    value = resolve(expr, source, aliases, packages, bindings)
+                    value = resolve(expr, source, aliases, layout, bindings)
                     if value is not None and len(value) <= 4096:
                         known[target.id] = value
                 if isinstance(stmt, (ast.With, ast.AsyncWith)):
@@ -133,7 +154,7 @@ def local_paths(tree, source, aliases, packages):
     return bindings
 
 
-def reads(tree, source, packages):
+def reads(tree, source, layout):
     aliases = {}
     statements = list(tree.body)
     for stmt in statements:
@@ -151,7 +172,7 @@ def reads(tree, source, packages):
         elif isinstance(stmt, ast.ImportFrom) and not stmt.level:
             for item in stmt.names:
                 aliases[item.asname or item.name] = canonical(f"{stmt.module}.{item.name}")
-    bindings = local_paths(tree, source, aliases, packages)
+    bindings = local_paths(tree, source, aliases, layout)
     for call in ast.walk(tree):
         if not isinstance(call, ast.Call):
             continue
@@ -166,7 +187,7 @@ def reads(tree, source, packages):
             base = None
             if isinstance(anchor, ast.Name) and anchor.id == "__package__":
                 base = posixpath.dirname(source)
-            elif package and package.split(".")[0] in packages:
+            elif package and package.split(".")[0] in layout.roots:
                 base = package.replace(".", "/")
             if (base and name and not name.startswith("/") and "\\" not in name
                     and ".." not in name.split("/") and len(call.args) == 2):
@@ -177,19 +198,27 @@ def reads(tree, source, packages):
         directory = isinstance(func, ast.Attribute) and func.attr == "iterdir"
         if directory or (isinstance(func, ast.Attribute) and func.attr in ("read_text", "read_bytes")):
             target = func.value
-        elif isinstance(func, ast.Name) and func.id == "open" and call.args:
-            mode = next((kw.value for kw in call.keywords if kw.arg == "mode"), None)
-            if len(call.args) > 1:
-                mode = call.args[1]
-            if mode is not None and literal(mode) is None:
+        elif ((isinstance(func, ast.Name) and func.id == "open" and call.args)
+              or (isinstance(func, ast.Attribute) and func.attr == "open")):
+            if isinstance(func, ast.Attribute):
+                path = resolve(func.value, source, aliases, layout, bindings)
+                if path is None:  # Ignore unrelated methods, e.g. archive.open().
+                    continue
+                args = call.args
+            else:
+                path = resolve(call.args[0], source, aliases, layout, bindings)
+                args = call.args[1:]
+            mode = args[0] if args else next(
+                (kw.value for kw in call.keywords if kw.arg == "mode"), None)
+            if ((mode is not None and literal(mode) is None)
+                    or any(kw.arg is None for kw in call.keywords)):
                 yield Read(call.lineno, None)
-                continue
-            if mode is not None and literal(mode) not in ("r", "rb", "rt"):
-                continue
-            target = call.args[0]
+            elif mode is None or literal(mode) in ("r", "rb", "rt"):
+                yield Read(call.lineno, path)
+            continue
         else:
             continue
-        yield Read(call.lineno, resolve(target, source, aliases, packages, bindings), directory)
+        yield Read(call.lineno, resolve(target, source, aliases, layout, bindings), directory)
 
 
 def directory_index(members):
@@ -238,7 +267,7 @@ def inspect_wheel(filename):
             members[path] = item
         if len(metadata) != 1:
             raise ValueError("Expected one .dist-info/WHEEL")
-        packages = {p.split("/")[0] for p in members if "/" in p}
+        layout = Layout({p.split("/")[0] for p in members if "/" in p}, members)
         folded = case_index(members)
         directories = directory_cases = None
         budget = 64 * 1024 * 1024
@@ -252,7 +281,7 @@ def inspect_wheel(filename):
             budget -= item.file_size
             try:
                 tree = ast.parse(wheel.read(item))
-                candidates = list(reads(tree, source, packages))
+                candidates = list(reads(tree, source, layout))
             except (SyntaxError, ValueError, RecursionError):
                 report["skipped_sources"].append(source)
                 continue

@@ -39,9 +39,19 @@ listed in the wheel. Case-sensitive hosts may fail even if local tests pass.
 - Direct read_text() and read_bytes() calls on paths constructed with
   pathlib.Path(__file__) or importlib.resources.files(package). Recognizes
   parent, resolve(), with_name(), joinpath() and literal / segments.
-- Built-in open(path) in simple read modes, two-argument pkgutil.get_data
-  and importlib.resources read_text, read_binary, open_text and open_binary.
-  Use a literal local package name or __package__ for package anchors.
+- The `files()` caller default, `files(__name__)`, `files(__package__)`,
+  and literal local names passed positionally or via `anchor=` or `package=`.
+  For a Python module like `samplekit/reader.py`, `files("samplekit.reader")`
+  resolves to `samplekit/`. A package with an `__init__.py` takes precedence
+  over a same-named .py file. The caller default and non-package modules
+  require Python 3.12+ at runtime or a compatible backport. The scanner
+  models the paths without checking API availability.
+- `.open()` on a resolved path and built-in `open(path)` with default
+  mode or literal `r`, `rb` or `rt`. Write modes are ignored. A dynamic
+  mode or expanded keyword arguments make the read unresolved.
+- Two-argument `pkgutil.get_data` and importlib.resources read_text,
+  read_binary, open_text and open_binary. Use a literal local package
+  name or `__package__` for package anchors.
 - Literal `os.path.join` segments on a path anchored at
   `os.path.dirname(__file__)`. Also recognizes `os.path.abspath(__file__)`
   and module-level import aliases.
@@ -91,6 +101,18 @@ alias shadowing, optional resources, namespace packages and generated files
 can lead to missed issues or false positives. Treat findings as review
 prompts. Keep a clean-install smoke test.
 
+For example, in `samplekit/reader.py` the following reads a file named
+`samplekit/two words.txt`. If a downstream tool drops that file after
+installation, a check of the original wheel cannot detect the later loss.
+
+```python
+from importlib.resources import files
+
+def greeting():
+    with (files() / "two words.txt").open(encoding="utf-8") as stream:
+        return stream.read()
+```
+
 Parsing skips sources above 2 MiB or beyond a 64 MiB total source budget
 and code the running interpreter cannot parse or traverse within its
 recursion limit. Directory checks reject an
@@ -98,5 +120,6 @@ index over 8,388,608 characters across unique directory paths.
 Use trusted build artifacts
 or an isolated environment with resource limits. This is not a sandbox.
 
-Run `python -m unittest -v` to test. Tested on Windows with Python 3.9.13.
+Run `python -m unittest -v` to test. Tested on Windows with Python 3.9,
+3.11, 3.12 and 3.14.
 MIT license.
