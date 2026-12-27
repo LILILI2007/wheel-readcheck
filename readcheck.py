@@ -272,10 +272,8 @@ def case_index(paths):
     return folded
 
 
-def source_paths(filename, dist, root):
-    prefix = "" if root == "." else root + "/"
-    if root != "." and ("\\" in root or any(p in ("", ".", "..") for p in root.split("/"))):
-        raise ValueError("Invalid source root")
+def source_archive(filename, read_setup=False):
+    script = None
     limit = 64 * 1024 * 1024
     with gzip.open(filename, "rb") as stream:
         data = stream.read(limit + 1)
@@ -284,7 +282,9 @@ def source_paths(filename, dist, root):
     paths = set()
     top = None
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
-        for item in archive:
+        for index, item in enumerate(archive):
+            if index >= 50000:
+                raise ValueError("Too many source archive members")
             parts = item.name.split("/")
             if "\\" in item.name or any(p in ("", ".", "..") for p in parts):
                 raise ValueError("Invalid source archive path")
@@ -297,8 +297,20 @@ def source_paths(filename, dist, root):
                 if not name or name in paths:
                     raise ValueError("Invalid or duplicate source file")
                 paths.add(name)
+                if read_setup and name == "setup.py":
+                    if not 0 <= item.size <= 1024 * 1024 or item.sparse is not None:
+                        raise ValueError("Expected a regular setup.py up to 1 MiB")
+                    script = archive.extractfile(item).read()
     if "PKG-INFO" not in paths:
         raise ValueError("Missing source PKG-INFO")
+    return top, paths, script
+
+
+def source_paths(filename, dist, root):
+    prefix = "" if root == "." else root + "/"
+    if root != "." and ("\\" in root or any(p in ("", ".", "..") for p in root.split("/"))):
+        raise ValueError("Invalid source root")
+    top, paths, _ = source_archive(filename)
     def identity(label):
         name, _, version = label.rpartition("-")
         return re.sub(r"[-_.]+", "-", name.lower()), version
@@ -309,6 +321,110 @@ def source_paths(filename, dist, root):
     if not selected:
         raise ValueError("Empty source root")
     return selected
+
+
+def setup_reads(tree):
+    """Consider eagerly evaluated expressions at module level only."""
+    aliases = {"open": "builtins.open"}
+    known = {}
+    layout = Layout(set(), set())
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for item in stmt.names:
+                if isinstance(stmt, ast.Import):
+                    name = item.asname or item.name.split(".")[0]
+                    aliases[name] = item.name if item.asname else name
+                else:
+                    name = item.asname or item.name
+                    aliases[name] = f"{stmt.module}.{item.name}"
+                known.pop(name, None)
+            continue
+        if isinstance(stmt, ast.With):
+            expr = stmt.items[0].context_expr
+        elif isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign)):
+            expr = stmt.value
+        else:
+            known.clear()
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                aliases.pop(stmt.name, None)
+            continue
+        if expr is None:
+            continue
+        nodes = list(ast.walk(expr))
+        if any(isinstance(n, ast.NamedExpr) for n in nodes):
+            known.clear()
+            continue
+        bindings = {n: known[n.id] for n in nodes if isinstance(n, ast.Name) and n.id in known}
+
+        def path(node):
+            return resolve(node, "root/setup.py", aliases, layout, bindings)
+
+        pending = [expr]
+        while pending:
+            call = pending.pop()
+            if isinstance(call, (ast.Lambda, ast.IfExp, ast.BoolOp, ast.ListComp, ast.SetComp,
+                                 ast.DictComp, ast.GeneratorExp)):
+                continue
+            pending.extend(ast.iter_child_nodes(call))
+            if not isinstance(call, ast.Call) or not call.args:
+                continue
+            if symbol(call.func, aliases) not in ("builtins.open", "codecs.open", "io.open"):
+                continue
+            mode = call.args[1] if len(call.args) > 1 else next(
+                (kw.value for kw in call.keywords if kw.arg == "mode"), None)
+            if (any(kw.arg is None for kw in call.keywords)
+                    or (mode is not None and literal(mode) is None)):
+                yield Read(call.lineno, None)
+                continue
+            if mode is not None and literal(mode) not in ("r", "rb", "rt"):
+                continue
+            target = literal(call.args[0])
+            if target is None:
+                absolute = path(call.args[0])
+                if absolute and absolute.startswith("root/"):
+                    target = absolute[5:]
+            if (not target or target.startswith("/") or ":" in target or "\\" in target
+                    or ".." in target.split("/")):
+                target = None
+            yield Read(call.lineno, posixpath.normpath(target) if target else None)
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            value = path(expr)
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    known.pop(target.id, None)
+                    aliases.pop(target.id, None)
+                    if value and len(value) <= 4096:
+                        known[target.id] = value
+                else:
+                    known.clear()
+        elif isinstance(stmt, ast.With):
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    known.pop(node.id, None)
+                    aliases.pop(node.id, None)
+
+
+def inspect_setup(filename):
+    _, paths, script = source_archive(filename, read_setup=True)
+    if script is None:
+        raise ValueError("No root setup.py in source archive")
+    try:
+        tree = ast.parse(script, filename="setup.py")
+    except (SyntaxError, ValueError) as exc:
+        raise ValueError("Cannot parse setup.py") from exc
+    folded = case_index(paths)
+    report = dict(checked=0, unresolved=0, findings=[], skipped_sources=[])
+    for line, target, _ in setup_reads(tree):
+        if target is None:
+            report["unresolved"] += 1
+            continue
+        report["checked"] += 1
+        if target not in paths:
+            matches = folded.get(target.casefold(), [])
+            report["findings"].append(dict(source="setup.py", line=line, target=target,
+                rule="case" if matches else "missing", alternatives=matches))
+    return report
 
 
 def inspect_wheel(filename, sdist=None, source_root="."):
@@ -395,7 +511,9 @@ def inspect_wheel(filename, sdist=None, source_root="."):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("wheel")
+    parser.add_argument("wheel", metavar="ARCHIVE")
+    parser.add_argument("--setup-reads", action="store_true",
+                        help="check root setup.py reads in a source .tar.gz instead of a wheel")
     parser.add_argument("--sdist", help="compare wheel resources and py.typed with a .tar.gz")
     parser.add_argument("--source-root", help="package parent inside sdist, e.g. src (default .)")
     parser.add_argument("--json", action="store_true")
@@ -406,7 +524,9 @@ def main():
         if args.source_root is not None and not args.sdist:
             parser.error("--source-root requires --sdist")
         root = "." if args.source_root is None else args.source_root
-        result = inspect_wheel(args.wheel, args.sdist, root)
+        if args.setup_reads and args.sdist:
+            parser.error("--setup-reads cannot be combined with --sdist")
+        result = inspect_setup(args.wheel) if args.setup_reads else inspect_wheel(args.wheel, args.sdist, root)
     except (OSError, zipfile.BadZipFile, ValueError, RuntimeError, EOFError, zlib.error,
             tarfile.TarError, OverflowError) as exc:
         print(ascii(str(exc)), file=sys.stderr)

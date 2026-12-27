@@ -8,7 +8,7 @@ import tempfile
 import unittest
 import zipfile
 
-from readcheck import inspect_wheel
+from readcheck import inspect_setup, inspect_wheel
 
 
 def build(folder, code, extras=None):
@@ -457,6 +457,75 @@ class SourceTests(unittest.TestCase):
         for args in [["--sdist", str(source)], ["--source-root", "src"]]:
             result = subprocess.run(cmd + args, capture_output=True)
             self.assertEqual(result.returncode, 2)
+            self.assertNotIn(b"Traceback", result.stderr)
+
+
+class SetupTests(unittest.TestCase):
+    def archive(self, code, *files):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        target = Path(temp.name) / "demo.tar.gz"
+        with tarfile.open(target, "w:gz") as archive:
+            for name in ("PKG-INFO", "setup.py") + files:
+                data = code.encode() if name == "setup.py" else b""
+                item = tarfile.TarInfo("demo-1/" + name)
+                item.size = len(data)
+                archive.addfile(item, io.BytesIO(data))
+        return target
+
+    def test_join(self):
+        report = inspect_setup(self.archive("""from os import path
+from codecs import open
+here = path.abspath(path.dirname(__file__))
+with open(path.join(here, 'README.md'), encoding='utf8') as f:
+    description = f.read()
+with open(path.join(here, 'package.json')) as f:
+    info = f.read()
+""", "package.json"))
+        self.assertEqual(report["checked"], 2)
+        self.assertEqual(report["findings"], [dict(source="setup.py", line=4,
+            target="README.md", rule="missing", alternatives=[])])
+
+    def test_case(self):
+        path = self.archive("setup(long_description=open('./readme.md').read())", "README.md")
+        row, = inspect_setup(path)["findings"]
+        self.assertEqual((row["rule"], row["alternatives"]), ("case", ["README.md"]))
+
+    def test_ignore(self):
+        report = inspect_setup(self.archive("""open('log', 'w')
+if flag: open('conditional')
+try: open('optional')
+except OSError: pass
+load = lambda: open('lazy')
+flag and open('short')
+def open(x): pass
+open('shadowed')
+"""))
+        self.assertEqual(report["checked"], 0)
+
+    def test_unknown(self):
+        report = inspect_setup(self.archive("""from os import path
+here = path.dirname(__file__)
+here = dynamic()
+open(path.join(here, 'data'))
+open('../outside')
+open('file', mode=mode)
+"""))
+        self.assertEqual((report["checked"], report["unresolved"]), (0, 3))
+
+    def test_bad_input(self):
+        for code, files in [("(", ()), ("", ("setup.py",)), ("", ("../x",)),
+                            ("#" * (1024 ** 2 + 1), ())]:
+            with self.assertRaises(ValueError):
+                inspect_setup(self.archive(code, *files))
+
+    def test_cli(self):
+        path = self.archive("raise RuntimeError('never execute')")
+        cmd = [sys.executable, str(Path(__file__).with_name("readcheck.py")),
+               "--setup-reads", str(path), "--json"]
+        for flags, expected in [([], 0), (["--require-reads"], 2), (["--sdist", str(path)], 2)]:
+            result = subprocess.run(cmd + flags, capture_output=True)
+            self.assertEqual(result.returncode, expected, result.stderr)
             self.assertNotIn(b"Traceback", result.stderr)
 
 

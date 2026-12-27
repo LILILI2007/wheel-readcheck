@@ -34,6 +34,37 @@ Add the file to the package data in your build configuration, rebuild and
 rerun. For a case finding, compare the spelling against the alternatives
 listed in the wheel. Case-sensitive hosts may fail even if local tests pass.
 
+## Check setup.py without a wheel
+
+A source installation can fail before a wheel exists. For example,
+[asciichartpy #107](https://github.com/kroitor/asciichart/issues/107)
+reports a build script that reads README.md from a distribution containing
+only README.rst. Check the published source archive directly:
+
+```sh
+python readcheck.py --setup-reads dist/example-1.0.tar.gz --require-reads
+python readcheck.py --setup-reads dist/example-1.0.tar.gz --json
+```
+
+This mode parses root setup.py (up to 1 MiB) without executing it. It
+checks positional paths passed to open, io.open and codecs.open in default,
+r, rt or rb mode. Examples include `open("README.md").read()` in setup()
+and `open(path.join(here, "package.json"))` when here is bound to
+`path.abspath(path.dirname(__file__))` using `from os import path`.
+Relative literals are interpreted from the source root. A missing file
+produces missing, while a case-only difference produces case with possible
+alternatives. Both return exit 1. Fix the manifest or filename and rebuild
+the source archive before retesting.
+
+Only top-level expressions, assignments and the first with context are
+considered. Functions, conditional blocks, comprehensions and fallback
+handlers are skipped. Dynamic paths may be unresolved. Rebinding, generated
+files and changes of working directory can invalidate these assumptions.
+This does not check pyproject.toml or prove that a build will succeed.
+Use --require-reads to return exit 2 if nothing was checked. A missing or
+unparseable setup.py is an input error. Use this mode separately from
+--sdist and --source-root.
+
 ## Compare a source distribution
 
 A wheel may ship a typing marker or data file that source installers
@@ -49,7 +80,8 @@ for a package directly under the project root. The root is relative to
 the single top-level directory in the gzip TAR. That directory must match
 the wheel's distribution name (normalized) and version (exact), and contain
 `PKG-INFO`. Only regular files and directories are supported. The archive
-is read into memory with a 64 MiB uncompressed limit.
+is read into memory with a 64 MiB uncompressed limit and a 50,000 member
+limit. These archive restrictions apply to both source modes.
 
 Each installed `py.typed` and each resolved read present in the wheel
 gets a case-sensitive source path check. A directory read needs at least
