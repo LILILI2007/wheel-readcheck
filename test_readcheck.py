@@ -1,0 +1,122 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+
+from readcheck import inspect_wheel
+
+
+def build(folder, code, extras=None):
+    wheel = Path(folder) / "samplekit-1.0-py3-none-any.whl"
+    info = "samplekit-1.0.dist-info/"
+    files = {
+        info + "WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        info + "METADATA": "Metadata-Version: 2.1\nName: samplekit\nVersion: 1.0\n",
+        "samplekit/__init__.py": code,
+    }
+    files.update(extras or {})
+    files[info + "RECORD"] = "".join(name + ",,\n" for name in files) + info + "RECORD,,\n"
+    with zipfile.ZipFile(wheel, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in files.items():
+            archive.writestr(name, data)
+    return wheel
+
+
+SAMPLE = """from importlib.resources import files
+def greeting():
+    return files(__package__).joinpath("hello.txt").read_text()
+"""
+
+
+class ResourceTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def run_cli(self, wheel, code, *args):
+        result = subprocess.run([sys.executable, str(Path(__file__).with_name("readcheck.py")),
+                                 str(wheel), "--json", *args], capture_output=True)
+        self.assertEqual(result.returncode, code, result.stderr)
+        return json.loads(result.stdout) if result.stdout else None
+
+    def test_missing(self):
+        result = self.run_cli(build(self.root, SAMPLE), 1)
+        self.assertEqual(result["findings"], [dict(source="samplekit/__init__.py",
+            line=3, target="samplekit/hello.txt", rule="missing", alternatives=[])])
+
+    def test_present(self):
+        result = self.run_cli(build(self.root, SAMPLE, {"samplekit/hello.txt": "hi"}), 0)
+        self.assertEqual(result["checked"], 1)
+
+    def test_relocated(self):
+        for lib in ("purelib", "platlib"):
+            path = f"samplekit-1.0.data/{lib}/samplekit/hello.txt"
+            self.assertEqual(self.run_cli(build(self.root, SAMPLE, {path: "hi"}), 0)["checked"], 1)
+
+    def test_aliases_and_case(self):
+        result = inspect_wheel(build(self.root, """
+from pathlib import Path as P
+import importlib.resources as res
+raise RuntimeError("must never run")
+(P(__file__).resolve().parent / 'a' / 'b').read_bytes()
+open(P(__file__).with_name('other'), 'rb')
+res.files('samplekit').joinpath('a', 'b').read_text()
+""", {"samplekit/a/B": ""}))
+        self.assertEqual(sorted(x["rule"] for x in result["findings"]), ["case","case","missing"])
+
+    def test_dynamic_and_write(self):
+        result = inspect_wheel(build(self.root, """
+from pathlib import Path
+open(Path(__file__).with_name('generated'), mode='w')
+(Path(__file__).parent / name).read_bytes()
+"""))
+        self.assertEqual((result["checked"], result["unresolved"]), (0, 1))
+
+    def test_syntax_error(self):
+        self.assertTrue(self.run_cli(build(self.root, "if :"), 2)["skipped_sources"])
+
+    def test_functions(self):
+        result = self.run_cli(build(self.root, """
+import pkgutil
+from importlib.resources import read_binary as load
+load(__package__, "missing.bin")
+pkgutil.get_data("samplekit", "data/table.csv")
+""", {"samplekit/data/table.csv": ""}), 1)
+        self.assertEqual(result["checked"], 2)
+        self.assertEqual(result["findings"][0]["target"], "samplekit/missing.bin")
+
+    def test_coverage_gate(self):
+        result = self.run_cli(build(self.root, "open(name)"), 2, "--require-reads")
+        self.assertEqual(result["unresolved"], 1)
+
+    def test_conditional_imports(self):
+        code = """
+if modern:
+    from importlib.resources import files
+    files('samplekit').joinpath('a.txt').read_text()
+else:
+    from importlib.resources import read_text
+    read_text('samplekit', 'a.txt', encoding='ascii')
+"""
+        self.assertEqual(self.run_cli(build(self.root, code), 1)["checked"], 2)
+
+    def test_size_limit(self):
+        self.assertTrue(self.run_cli(build(self.root, "#" * 2097153), 2)["skipped_sources"])
+
+    def test_invalid_archive(self):
+        file = self.root / "invalid.whl"
+        file.write_bytes(b"invalid")
+        self.assertIsNone(self.run_cli(file, 2))
+
+    def test_duplicate(self):
+        with self.assertRaises(ValueError):
+            inspect_wheel(build(self.root, SAMPLE, {
+                "samplekit-1.0.data/purelib/samplekit/__init__.py": ""}))
+
+
+if __name__ == "__main__":
+    unittest.main()
