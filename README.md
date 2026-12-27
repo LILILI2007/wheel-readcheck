@@ -42,6 +42,9 @@ listed in the wheel. Case-sensitive hosts may fail even if local tests pass.
 - Built-in open(path) in simple read modes, two-argument pkgutil.get_data
   and importlib.resources read_text, read_binary, open_text and open_binary.
   Use a literal local package name or __package__ for package anchors.
+- Literal `os.path.join` segments on a path anchored at
+  `os.path.dirname(__file__)`. Also recognizes `os.path.abspath(__file__)`
+  and module-level import aliases.
 - Direct iterdir() calls on the same path expressions, including
   `files(__package__).joinpath("schemas").iterdir()`. A trailing slash in
   a finding means a directory. At least one file under that prefix must
@@ -52,6 +55,28 @@ listed in the wheel. Case-sensitive hosts may fail even if local tests pass.
   The scanner maps .data/purelib
   and .data/platlib entries to their installed locations.
 
+## Reads through local variables
+
+For example, this read requires `messages/hello.txt` next to the Python
+module in the installed wheel. The reported line is the call to `open`.
+
+```python
+from os import path
+
+def greeting():
+    root = path.dirname(__file__)
+    target = path.join(root, "messages", "hello.txt")
+    with open(target, encoding="utf-8") as stream:
+        return stream.read()
+```
+
+Readcheck follows simple name assignments in one statement block, including
+annotated assignments and paths built with pathlib or importlib.resources.
+Reassignment replaces the previous value. It can follow a path through a
+simple guard that raises or returns. It does not carry values into a nested
+block, another function, a comprehension or a lambda. Complex statements
+can clear known paths. Stored paths longer than 4096 characters are ignored.
+
 ## CI and limitations
 
 Exit 0 means no finding among checked reads. Exit 1 means missing or
@@ -61,13 +86,14 @@ unresolved candidate counts, findings and skipped_sources. Input errors
 before a report can be built go to stderr.
 
 Unresolved includes ordinary file reads. Unsupported APIs may be invisible
-even to that counter. Dynamic paths, intermediate variables, local imports,
+even to that counter. Dynamic paths, complex control flow, local imports,
 alias shadowing, optional resources, namespace packages and generated files
 can lead to missed issues or false positives. Treat findings as review
 prompts. Keep a clean-install smoke test.
 
 Parsing skips sources above 2 MiB or beyond a 64 MiB total source budget
-and code the running interpreter cannot parse. Directory checks reject an
+and code the running interpreter cannot parse or traverse within its
+recursion limit. Directory checks reject an
 index over 8,388,608 characters across unique directory paths.
 Use trusted build artifacts
 or an isolated environment with resource limits. This is not a sandbox.

@@ -38,6 +38,14 @@ def list_data():
     return sorted(p.name for p in files(__package__).joinpath('data').iterdir())
 """
 
+JOINED = """from os import path as p
+def greeting():
+    root = p.dirname(p.abspath(__file__))
+    target: str = p.join(root, 'messages', 'hello.txt')
+    with open(target, encoding='utf-8') as stream:
+        return stream.read()
+"""
+
 
 class ResourceTests(unittest.TestCase):
     def setUp(self):
@@ -86,6 +94,11 @@ open(Path(__file__).with_name('generated'), mode='w')
 
     def test_syntax_error(self):
         self.assertTrue(self.run_cli(build(self.root, "if :"), 2)["skipped_sources"])
+
+    def test_deep_expression(self):
+        code = "var = base" + ".parent" * 1500
+        result = self.run_cli(build(self.root, code), 2)
+        self.assertEqual(result["skipped_sources"], ["samplekit/__init__.py"])
 
     def test_functions(self):
         result = self.run_cli(build(self.root, """
@@ -155,6 +168,93 @@ Path(dynamic).iterdir()
         with self.assertRaises(ValueError):
             inspect_wheel(build(self.root, SAMPLE, {
                 "samplekit-1.0.data/purelib/samplekit/__init__.py": ""}))
+
+    def test_joined_file(self):
+        data = "samplekit/messages/hello.txt"
+        result = self.run_cli(build(self.root, JOINED), 1, "--require-reads")
+        self.assertEqual(result["findings"], [dict(source="samplekit/__init__.py",
+            line=5, target=data, rule="missing", alternatives=[])])
+        fixed = self.run_cli(build(self.root, JOINED, {data: "ok"}), 0, "--require-reads")
+        self.assertEqual((fixed["checked"], fixed["unresolved"]), (1, 0))
+
+    def test_join_guard_and_alias(self):
+        code = """
+from os.path import dirname as directory, join
+def load(enabled):
+    if enabled:
+        folder = join(directory(__file__))
+        payload = join(folder, "data.txt")
+        if not ready(payload):
+            raise ValueError()
+        return open(payload, 'rb')
+"""
+        result = inspect_wheel(build(self.root, code, {"samplekit/Data.txt": ""}))
+        self.assertEqual(result["findings"][0]["alternatives"], ["samplekit/Data.txt"])
+
+    def test_no_stale_paths(self):
+        code = """
+import os
+p = os.path.join(os.path.dirname(__file__), 'old')
+open(p)
+p = dynamic()
+open(p)
+p = os.path.dirname(__file__)
+if change:
+    p = elsewhere
+open(p)
+def function(p):
+    open(p)
+"""
+        result = inspect_wheel(build(self.root, code))
+        self.assertEqual((result["checked"], result["unresolved"]), (1, 3))
+        self.assertEqual(result["findings"][0]["target"], "samplekit/old")
+
+    def test_no_scope_leaks(self):
+        code = """
+from pathlib import Path
+p = Path(__file__).with_name('old')
+def f():
+    open(p)
+def g():
+    p = Path(__file__).with_name('a')
+    return [open(p) for p in inputs]
+def h():
+    p = Path(__file__).with_name('b')
+    return lambda p: open(p)
+def k():
+    p = Path(__file__).with_name('c')
+    if ready(p := dynamic()):
+        raise ValueError()
+    open(p)
+"""
+        result = inspect_wheel(build(self.root, code))
+        self.assertEqual((result["checked"], result["unresolved"]), (0, 4))
+
+    def test_pathlib_reassignment(self):
+        result = inspect_wheel(build(self.root, """
+from pathlib import Path
+base = Path(__file__).parent
+base = base / 'nested'
+child = base.joinpath('data')
+child.read_bytes()
+base.iterdir()
+"""))
+        self.assertEqual([r["target"] for r in result["findings"]],
+                         ["samplekit/nested/data", "samplekit/nested/"])
+
+    def test_unsupported_joins(self):
+        result = inspect_wheel(build(self.root, """
+import os.path
+folder = os.path.dirname(__file__)
+open(os.path.join(folder, '/external'))
+open(os.path.join(folder, '../../other'))
+open(os.path.join(folder, name))
+open(os.path.join(folder, 'C:/data'))
+open(os.path.join(folder, 'new'), 'w')
+open(os.path.join(os.path.dirname(__file__), 'local'))
+"""))
+        self.assertEqual((result["checked"], result["unresolved"]), (1, 4))
+        self.assertEqual(result["findings"][0]["target"], "samplekit/local")
 
 
 if __name__ == "__main__":

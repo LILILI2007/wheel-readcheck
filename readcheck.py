@@ -33,19 +33,26 @@ def symbol(node, aliases):
     return ""
 
 
-def resolve(node, source, aliases, packages):
+def resolve(node, source, aliases, packages, bindings):
+    def path(expr):
+        return resolve(expr, source, aliases, packages, bindings)
+
+    if isinstance(node, ast.Name):
+        return bindings.get(node)
     if isinstance(node, ast.Attribute) and node.attr == "parent":
-        base = resolve(node.value, source, aliases, packages)
+        base = path(node.value)
         return posixpath.dirname(base) if base else None
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-        base = resolve(node.left, source, aliases, packages)
+        base = path(node.left)
         parts = [literal(node.right)]
     elif isinstance(node, ast.Call) and not node.keywords:
         name = symbol(node.func, aliases)
-        if name == "pathlib.Path" and len(node.args) == 1:
+        if name in ("pathlib.Path", "os.path.dirname", "os.path.abspath") and len(node.args) == 1:
             arg = node.args[0]
-            if isinstance(arg, ast.Name) and arg.id == "__file__":
-                return source
+            base = source if isinstance(arg, ast.Name) and arg.id == "__file__" else path(arg)
+            if name == "os.path.dirname":
+                return posixpath.dirname(base) if base else None
+            return base
         if name == "importlib.resources.files" and len(node.args) == 1:
             arg = node.args[0]
             if isinstance(arg, ast.Name) and arg.id == "__package__":
@@ -53,16 +60,22 @@ def resolve(node, source, aliases, packages):
             package = literal(arg)
             if package and package.split(".")[0] in packages:
                 return package.replace(".", "/")
-        if not isinstance(node.func, ast.Attribute):
-            return None
-        base = resolve(node.func.value, source, aliases, packages)
-        if node.func.attr == "resolve" and not node.args:
-            return base
-        if node.func.attr == "with_name" and len(node.args) == 1 and base:
-            base = posixpath.dirname(base)
-        elif node.func.attr != "joinpath":
-            return None
-        parts = [literal(arg) for arg in node.args]
+        if name == "os.path.join" and node.args:
+            base = path(node.args[0])
+            if len(node.args) == 1:
+                return base
+            parts = [literal(arg) for arg in node.args[1:]]
+        else:
+            if not isinstance(node.func, ast.Attribute):
+                return None
+            base = path(node.func.value)
+            if node.func.attr == "resolve" and not node.args:
+                return base
+            if node.func.attr == "with_name" and len(node.args) == 1 and base:
+                base = posixpath.dirname(base)
+            elif node.func.attr != "joinpath":
+                return None
+            parts = [literal(arg) for arg in node.args]
     else:
         return None
     if base is None or not parts or not all(
@@ -70,6 +83,54 @@ def resolve(node, source, aliases, packages):
         return None
     result = posixpath.normpath(posixpath.join(base, *parts))
     return None if result == ".." or result.startswith("../") else result
+
+
+def local_paths(tree, source, aliases, packages):
+    """Record path values by use site. Never merge different suites or scopes."""
+    bindings = {}
+    for parent in ast.walk(tree):
+        for _, suite in ast.iter_fields(parent):
+            if not isinstance(suite, list) or not suite or not isinstance(suite[0], ast.stmt):
+                continue
+            known = {}
+            for stmt in suite:
+                target = None
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                    target, expr = stmt.targets[0], stmt.value
+                elif isinstance(stmt, ast.AnnAssign):
+                    target, expr = stmt.target, stmt.value
+                elif isinstance(stmt, (ast.Expr, ast.Return)):
+                    expr = stmt.value
+                elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    expr = stmt.items[0].context_expr
+                elif isinstance(stmt, ast.If) and all(
+                        isinstance(s, (ast.Raise, ast.Return, ast.Pass, ast.Expr))
+                        for s in stmt.body + stmt.orelse):
+                    # Let simple guards pass unless an assignment expression intervenes.
+                    expr = stmt
+                else:
+                    known.clear()
+                    continue
+                if expr is None or (target is not None and not isinstance(target, ast.Name)):
+                    known.clear()
+                    continue
+                if known:
+                    nodes = list(ast.walk(expr))
+                    if any(isinstance(n, (ast.Lambda, ast.comprehension, ast.NamedExpr))
+                           for n in nodes):
+                        known.clear()
+                        continue
+                    for n in nodes:
+                        if isinstance(n, ast.Name) and n.id in known:
+                            bindings[n] = known[n.id]
+                if target is not None:
+                    known.pop(target.id, None)
+                    value = resolve(expr, source, aliases, packages, bindings)
+                    if value is not None and len(value) <= 4096:
+                        known[target.id] = value
+                if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    known.clear()
+    return bindings
 
 
 def reads(tree, source, packages):
@@ -90,6 +151,7 @@ def reads(tree, source, packages):
         elif isinstance(stmt, ast.ImportFrom) and not stmt.level:
             for item in stmt.names:
                 aliases[item.asname or item.name] = canonical(f"{stmt.module}.{item.name}")
+    bindings = local_paths(tree, source, aliases, packages)
     for call in ast.walk(tree):
         if not isinstance(call, ast.Call):
             continue
@@ -127,7 +189,7 @@ def reads(tree, source, packages):
             target = call.args[0]
         else:
             continue
-        yield Read(call.lineno, resolve(target, source, aliases, packages), directory)
+        yield Read(call.lineno, resolve(target, source, aliases, packages, bindings), directory)
 
 
 def directory_index(members):
@@ -190,10 +252,11 @@ def inspect_wheel(filename):
             budget -= item.file_size
             try:
                 tree = ast.parse(wheel.read(item))
+                candidates = list(reads(tree, source, packages))
             except (SyntaxError, ValueError, RecursionError):
                 report["skipped_sources"].append(source)
                 continue
-            for line, target, directory in reads(tree, source, packages):
+            for line, target, directory in candidates:
                 if target is None:
                     report["unresolved"] += 1
                     continue
