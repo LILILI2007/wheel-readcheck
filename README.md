@@ -34,6 +34,34 @@ Add the file to the package data in your build configuration, rebuild and
 rerun. For a case finding, compare the spelling against the alternatives
 listed in the wheel. Case-sensitive hosts may fail even if local tests pass.
 
+## Check symbolic links in a source distribution
+
+A README can appear in a file listing but point outside the package.
+For example, [GitLint #460](https://github.com/jorisroovers/gitlint/issues/460)
+reports a failed wheel build from an sdist with a linked README.
+
+```sh
+python readcheck.py --sdist-links dist/example-1.0.tar.gz
+```
+
+This standalone check follows POSIX paths inside the archive in memory,
+including chains and implicit directories. It checks spelling exactly.
+For `'README.md' link-external '../README.md' []`, include a regular
+copy at build time or point the link to a file shipped inside the package.
+Other rules are `link-missing` for absent components, `link-not-directory`
+for traversal through a file, `link-invalid` for empty, drive-prefixed or
+backslash targets, and `link-limit` for over 40 hops or 16,384 expanded
+target characters per link. A cycle will hit the limit.
+
+Exit 0 includes archives with zero links. Exit 1 means findings. Exit 2
+includes conflicting paths, hard links, targets longer than 4096 characters
+and unsupported archive layouts. The archive must contain a single root
+with regular PKG-INFO. Limits are 64 MiB decompressed and 50,000 members.
+Use --json for machine-readable output. Checked counts symbolic links.
+Run separately from --setup-reads, --sdist and --require-reads. The other
+source checks still require regular files and directories. This check
+does not predict platform extraction behavior or guarantee safe extraction.
+
 ## Check setup.py without a wheel
 
 A source installation can fail before a wheel exists. For example,

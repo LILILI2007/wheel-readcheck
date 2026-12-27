@@ -8,7 +8,7 @@ import tempfile
 import unittest
 import zipfile
 
-from readcheck import inspect_setup, inspect_wheel
+from readcheck import inspect_links, inspect_setup, inspect_wheel
 
 
 def build(folder, code, extras=None):
@@ -458,6 +458,61 @@ class SourceTests(unittest.TestCase):
             result = subprocess.run(cmd + args, capture_output=True)
             self.assertEqual(result.returncode, 2)
             self.assertNotIn(b"Traceback", result.stderr)
+
+
+class LinkTests(unittest.TestCase):
+    def archive(self, entries):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "sample.tar.gz"
+        with tarfile.open(path, "w:gz") as archive:
+            for name, target in [("PKG-INFO", None), ("docs/info", None)] + entries:
+                item = tarfile.TarInfo("demo/" + name)
+                if target is not None:
+                    item.type = tarfile.SYMTYPE
+                    item.linkname = target
+                archive.addfile(item)
+        return path
+
+    def test_relative(self):
+        report = inspect_links(self.archive([("docs/a", "../b/info"), ("b", "./docs"),
+                                             ("readme", "docs/a"), ("docs/c", "..")]))
+        self.assertEqual(report["checked"], 4)
+        self.assertFalse(report["findings"])
+
+    def test_components(self):
+        entries = [("a", "absent/../docs"), ("b", "docs/info/"),
+                   ("c", "docs/info/.."), ("d", "Docs/info"), ("e", "docs/")]
+        rows = inspect_links(self.archive(entries))["findings"]
+        self.assertEqual([r["rule"] for r in rows], ["link-missing", "link-not-directory",
+                                                     "link-not-directory", "link-missing"])
+
+    def test_external(self):
+        rows = inspect_links(self.archive([("a", "../a"), ("b", "/b"), ("c", "a"),
+                                           ("d", "docs/../../d")]))["findings"]
+        self.assertEqual([r["rule"] for r in rows], ["link-external"] * 4)
+
+    def test_invalid_or_loop(self):
+        entries = [("a", "b"), ("b", "a"), ("c", "C:/file"), ("d", "docs\\info")]
+        rows = inspect_links(self.archive(entries))["findings"]
+        self.assertEqual([r["rule"] for r in rows], ["link-limit"] * 2 + ["link-invalid"] * 2)
+
+    def test_ambiguous(self):
+        for entries in [[("docs", ".")], [("docs/info", ".")], [("x", "."), ("x", None)]]:
+            with self.assertRaises(ValueError):
+                inspect_links(self.archive(entries))
+        with self.assertRaises(ValueError):
+            inspect_setup(self.archive([("x", "docs")]))
+
+    def test_exit(self):
+        for entries, flags, status in [([], [], 0), ([("bad", "../x")], [], 1),
+                                       ([], ["--require-reads"], 2), ([], ["--setup-reads"], 2)]:
+            cmd = [sys.executable, str(Path(__file__).with_name("readcheck.py")),
+                   "--sdist-links", str(self.archive(entries)), "--json"]
+            result = subprocess.run(cmd + flags, capture_output=True)
+            self.assertEqual(result.returncode, status, result.stderr)
+            if status != 2:
+                self.assertEqual(json.loads(result.stdout)["checked"], len(entries))
 
 
 class SetupTests(unittest.TestCase):

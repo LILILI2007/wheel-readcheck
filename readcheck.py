@@ -10,7 +10,7 @@ import sys
 import tarfile
 import zipfile
 import zlib
-from collections import namedtuple
+from collections import deque, namedtuple
 
 
 Read = namedtuple("Read", "line target directory", defaults=(False,))
@@ -272,7 +272,7 @@ def case_index(paths):
     return folded
 
 
-def source_archive(filename, read_setup=False):
+def source_archive(filename, read_setup=False, link_index=None):
     script = None
     limit = 64 * 1024 * 1024
     with gzip.open(filename, "rb") as stream:
@@ -290,10 +290,21 @@ def source_archive(filename, read_setup=False):
                 raise ValueError("Invalid source archive path")
             if top is None:
                 top = parts[0]
-            if parts[0] != top or not (item.isdir() or item.isreg()):
+            is_link = link_index is not None and item.issym()
+            if parts[0] != top or not (item.isdir() or item.isreg() or is_link):
                 raise ValueError("Expected one source tree with regular files and directories")
+            name = "/".join(parts[1:])
+            if link_index is not None:
+                links, dirs = link_index
+                if name in paths or name in links or name in dirs:
+                    raise ValueError("Duplicate source member")
+                if is_link:
+                    if not name or len(item.linkname) > 4096:
+                        raise ValueError("Invalid or oversized symbolic link")
+                    links[name] = item.linkname
+                elif item.isdir():
+                    dirs.add(name)
             if item.isreg():
-                name = "/".join(parts[1:])
                 if not name or name in paths:
                     raise ValueError("Invalid or duplicate source file")
                 paths.add(name)
@@ -304,6 +315,57 @@ def source_archive(filename, read_setup=False):
     if "PKG-INFO" not in paths:
         raise ValueError("Missing source PKG-INFO")
     return top, paths, script
+
+
+def inspect_links(filename):
+    links, dirs = {}, set()
+    _, files, _ = source_archive(filename, link_index=(links, dirs))
+    leaves = files | links.keys()
+    dirs.update(directory_index(leaves | dirs))
+    if leaves & dirs:
+        raise ValueError("Source path is both a directory and a file")
+
+    def resolve_link(name):
+        parent = posixpath.dirname(name)
+        pending = deque([posixpath.basename(name)])
+        hops = 0
+        budget = 16384
+        while pending:
+            part = pending.popleft()
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not parent:
+                    return "link-external"
+                parent = posixpath.dirname(parent)
+                continue
+            path = posixpath.join(parent, part)
+            if path in links:
+                hops += 1
+                target = links[path]
+                budget -= len(target)
+                if hops > 40 or budget < 0:
+                    return "link-limit"
+                if not target or "\\" in target or re.match(r"^[A-Za-z]:", target):
+                    return "link-invalid"
+                if target.startswith("/"):
+                    return "link-external"
+                pending.extendleft(reversed(target.split("/")))
+            elif path in dirs:
+                parent = path
+            elif path not in files:
+                return "link-missing"
+            elif pending:
+                return "link-not-directory"
+        return None
+
+    findings = []
+    for name in sorted(links):
+        rule = resolve_link(name)
+        if rule:
+            findings.append(dict(source=name, line=None, rule=rule,
+                                 target=links[name], alternatives=[]))
+    return dict(checked=len(links), unresolved=0, skipped_sources=[], findings=findings)
 
 
 def source_paths(filename, dist, root):
@@ -512,9 +574,12 @@ def inspect_wheel(filename, sdist=None, source_root="."):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", metavar="ARCHIVE")
-    parser.add_argument("--setup-reads", action="store_true",
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--sdist-links", action="store_true",
+                       help="check symbolic links inside a source .tar.gz")
+    modes.add_argument("--setup-reads", action="store_true",
                         help="check root setup.py reads in a source .tar.gz instead of a wheel")
-    parser.add_argument("--sdist", help="compare wheel resources and py.typed with a .tar.gz")
+    modes.add_argument("--sdist", help="compare wheel resources and py.typed with a .tar.gz")
     parser.add_argument("--source-root", help="package parent inside sdist, e.g. src (default .)")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--require-reads", action="store_true",
@@ -524,9 +589,14 @@ def main():
         if args.source_root is not None and not args.sdist:
             parser.error("--source-root requires --sdist")
         root = "." if args.source_root is None else args.source_root
-        if args.setup_reads and args.sdist:
-            parser.error("--setup-reads cannot be combined with --sdist")
-        result = inspect_setup(args.wheel) if args.setup_reads else inspect_wheel(args.wheel, args.sdist, root)
+        if args.sdist_links:
+            if args.require_reads:
+                parser.error("--require-reads does not apply to --sdist-links")
+            result = inspect_links(args.wheel)
+        elif args.setup_reads:
+            result = inspect_setup(args.wheel)
+        else:
+            result = inspect_wheel(args.wheel, args.sdist, root)
     except (OSError, zipfile.BadZipFile, ValueError, RuntimeError, EOFError, zlib.error,
             tarfile.TarError, OverflowError) as exc:
         print(ascii(str(exc)), file=sys.stderr)
