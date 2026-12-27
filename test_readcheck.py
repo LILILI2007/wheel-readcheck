@@ -30,6 +30,14 @@ def greeting():
     return files(__package__).joinpath("hello.txt").read_text()
 """
 
+DIRECTORY = """try:
+    from importlib.resources import files
+except ImportError:
+    from importlib_resources import files
+def list_data():
+    return sorted(p.name for p in files(__package__).joinpath('data').iterdir())
+"""
+
 
 class ResourceTests(unittest.TestCase):
     def setUp(self):
@@ -106,6 +114,37 @@ else:
 
     def test_size_limit(self):
         self.assertTrue(self.run_cli(build(self.root, "#" * 2097153), 2)["skipped_sources"])
+
+    def test_directory_required(self):
+        for extras in ({}, {"samplekit/data": "file"}, {"samplekit/data/": ""}):
+            result = self.run_cli(build(self.root, DIRECTORY, extras), 1)
+            self.assertEqual(result["findings"], [dict(source="samplekit/__init__.py",
+                line=6, target="samplekit/data/", rule="missing", alternatives=[])])
+
+    def test_nested_directory(self):
+        result = self.run_cli(build(self.root, DIRECTORY, {
+            "samplekit-1.0.data/purelib/samplekit/data/sub/x": "ok"}), 0, "--require-reads")
+        self.assertEqual(result["checked"], 1)
+
+    def test_directory_case(self):
+        result = inspect_wheel(build(self.root, DIRECTORY, {"samplekit/Data/x": ""}))
+        self.assertEqual(result["findings"][0]["alternatives"], ["samplekit/Data/"])
+        self.assertEqual(result["findings"][0]["rule"], "case")
+
+    def test_deep_directory_limit(self):
+        with self.assertRaisesRegex(ValueError, "Directory index"):
+            inspect_wheel(build(self.root, DIRECTORY, {"d/" * 3000 + "x": ""}))
+
+    def test_backport_and_pathlib(self):
+        result = inspect_wheel(build(self.root, """
+import importlib_resources as res
+from pathlib import Path
+res.files(__package__).iterdir()
+Path(__file__).parent.iterdir()
+Path(dynamic).iterdir()
+"""))
+        self.assertEqual((result["checked"], result["unresolved"], result["findings"]),
+                         (2, 1, []))
 
     def test_invalid_archive(self):
         file = self.root / "invalid.whl"
