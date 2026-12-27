@@ -1,9 +1,13 @@
 """Find literal resource reads missing from a Python wheel."""
 import argparse
 import ast
+import gzip
+import io
 import json
 import posixpath
+import re
 import sys
+import tarfile
 import zipfile
 import zlib
 from collections import namedtuple
@@ -268,7 +272,46 @@ def case_index(paths):
     return folded
 
 
-def inspect_wheel(filename):
+def source_paths(filename, dist, root):
+    prefix = "" if root == "." else root + "/"
+    if root != "." and ("\\" in root or any(p in ("", ".", "..") for p in root.split("/"))):
+        raise ValueError("Invalid source root")
+    limit = 64 * 1024 * 1024
+    with gzip.open(filename, "rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Source archive exceeds 64 MiB uncompressed")
+    paths = set()
+    top = None
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        for item in archive:
+            parts = item.name.split("/")
+            if "\\" in item.name or any(p in ("", ".", "..") for p in parts):
+                raise ValueError("Invalid source archive path")
+            if top is None:
+                top = parts[0]
+            if parts[0] != top or not (item.isdir() or item.isreg()):
+                raise ValueError("Expected one source tree with regular files and directories")
+            if item.isreg():
+                name = "/".join(parts[1:])
+                if not name or name in paths:
+                    raise ValueError("Invalid or duplicate source file")
+                paths.add(name)
+    if "PKG-INFO" not in paths:
+        raise ValueError("Missing source PKG-INFO")
+    def identity(label):
+        name, _, version = label.rpartition("-")
+        return re.sub(r"[-_.]+", "-", name.lower()), version
+
+    if identity(top) != identity(dist):
+        raise ValueError("Source directory does not match wheel distribution and version")
+    selected = {p[len(prefix):] for p in paths if p.startswith(prefix)}
+    if not selected:
+        raise ValueError("Empty source root")
+    return selected
+
+
+def inspect_wheel(filename, sdist=None, source_root="."):
     report = dict(checked=0, unresolved=0, findings=[], skipped_sources=[])
     with zipfile.ZipFile(filename) as wheel:
         members = {}
@@ -293,6 +336,25 @@ def inspect_wheel(filename):
             members[path] = item
         if len(metadata) != 1:
             raise ValueError("Expected one .dist-info/WHEEL")
+        sources = None
+        source_dirs = None
+        if sdist is not None:
+            sources = source_paths(sdist, metadata[0][:-len(".dist-info")], source_root)
+            report["sdist_checked"] = 0
+
+            def compare(source, line, target, directory=False):
+                nonlocal source_dirs
+                report["sdist_checked"] += 1
+                if directory and source_dirs is None:
+                    source_dirs = directory_index(sources)
+                if target not in (source_dirs if directory else sources):
+                    report["findings"].append(dict(source=source, line=line,
+                        target=target + ("/" if directory else ""),
+                        rule="sdist-missing", alternatives=[]))
+
+            for source in sorted(members):
+                if posixpath.basename(source) == "py.typed":
+                    compare(source, None, source)
         layout = Layout({p.split("/")[0] for p in members if "/" in p}, members)
         folded = case_index(members)
         directories = directory_cases = None
@@ -326,27 +388,38 @@ def inspect_wheel(filename):
                         matches = [path + "/" for path in matches]
                     report["findings"].append(dict(source=source, line=line, target=target,
                         rule="case" if matches else "missing", alternatives=matches))
+                elif sources is not None:
+                    compare(source, line, target, directory)
     return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel")
+    parser.add_argument("--sdist", help="compare wheel resources and py.typed with a .tar.gz")
+    parser.add_argument("--source-root", help="package parent inside sdist, e.g. src (default .)")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--require-reads", action="store_true",
                         help="exit 2 when no resource reads could be resolved")
     args = parser.parse_args()
     try:
-        result = inspect_wheel(args.wheel)
-    except (OSError, zipfile.BadZipFile, ValueError, RuntimeError, EOFError, zlib.error) as exc:
+        if args.source_root is not None and not args.sdist:
+            parser.error("--source-root requires --sdist")
+        root = "." if args.source_root is None else args.source_root
+        result = inspect_wheel(args.wheel, args.sdist, root)
+    except (OSError, zipfile.BadZipFile, ValueError, RuntimeError, EOFError, zlib.error,
+            tarfile.TarError, OverflowError) as exc:
         print(ascii(str(exc)), file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(result, indent=2))
     else:
         for row in result["findings"]:
-            print(f"{row['source']!a}:{row['line']} {row['rule']} {row['target']!a}",
+            location = "" if row["line"] is None else f":{row['line']}"
+            print(f"{row['source']!a}{location} {row['rule']} {row['target']!a}",
                   ascii(row["alternatives"]))
+        if args.sdist:
+            print("Source checks:", result["sdist_checked"])
         print("Checked:", result["checked"], "Unresolved:", result["unresolved"],
               "Skipped sources:", ascii(result["skipped_sources"]))
     if result["skipped_sources"] or (args.require_reads and not result["checked"]):

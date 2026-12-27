@@ -1,7 +1,9 @@
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -394,6 +396,68 @@ open(os.path.join(os.path.dirname(__file__), 'local'))
 """))
         self.assertEqual((result["checked"], result["unresolved"]), (1, 4))
         self.assertEqual(result["findings"][0]["target"], "samplekit/local")
+
+
+class SourceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.wheel = build(self.root, SAMPLE, {"samplekit/hello.txt": "hi", "samplekit/py.typed": ""})
+
+    def archive(self, *paths, top="samplekit-1.0"):
+        target = self.root / "source.tar.gz"
+        with tarfile.open(target, "w:gz") as archive:
+            for path in ("PKG-INFO",) + paths:
+                item = tarfile.TarInfo(top + "/" + path)
+                archive.addfile(item, io.BytesIO())
+        return target
+
+    def test_missing_marker(self):
+        report = inspect_wheel(self.wheel, self.archive("samplekit/hello.txt"))
+        self.assertEqual(report["sdist_checked"], 2)
+        self.assertEqual(report["findings"], [dict(source="samplekit/py.typed", line=None,
+                         target="samplekit/py.typed", rule="sdist-missing", alternatives=[])])
+        self.assertNotIn("sdist_checked", inspect_wheel(self.wheel))
+
+    def test_src_layout(self):
+        archive = self.archive("src/samplekit/hello.txt", "src/samplekit/py.typed")
+        self.assertFalse(inspect_wheel(self.wheel, archive, "src")["findings"])
+        with self.assertRaises(ValueError):
+            inspect_wheel(self.wheel, archive, "lib")
+
+    def test_read_location(self):
+        result = inspect_wheel(self.wheel, self.archive("samplekit/py.typed"))
+        self.assertEqual(result["findings"][0]["line"], 3)
+        self.assertEqual(result["findings"][0]["target"], "samplekit/hello.txt")
+
+    def test_directory_contents(self):
+        wheel = build(self.root, DIRECTORY, {"samplekit/data/a": "a"})
+        result = inspect_wheel(wheel, self.archive("samplekit/data/b"))
+        self.assertFalse(result["findings"])
+        result = inspect_wheel(wheel, self.archive())
+        self.assertEqual(result["findings"][0]["target"], "samplekit/data/")
+
+    def test_bad_source(self):
+        for paths in [("../bad",), ("a", "a"), ("x\\y",)]:
+            with self.assertRaises(ValueError):
+                inspect_wheel(self.wheel, self.archive(*paths))
+        with self.assertRaises(ValueError):
+            inspect_wheel(self.wheel, self.archive(top="samplekit-1.1"))
+        with self.assertRaises(ValueError):
+            inspect_wheel(self.wheel, self.archive(), "../bad")
+
+    def test_cli(self):
+        cmd = [sys.executable, str(Path(__file__).with_name("readcheck.py")), str(self.wheel)]
+        source = self.archive("samplekit/hello.txt")
+        result = subprocess.run(cmd + ["--sdist", str(source), "--json"], capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["sdist_checked"], 2)
+        source.write_bytes(b"bad")
+        for args in [["--sdist", str(source)], ["--source-root", "src"]]:
+            result = subprocess.run(cmd + args, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn(b"Traceback", result.stderr)
 
 
 if __name__ == "__main__":

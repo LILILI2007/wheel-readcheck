@@ -34,6 +34,34 @@ Add the file to the package data in your build configuration, rebuild and
 rerun. For a case finding, compare the spelling against the alternatives
 listed in the wheel. Case-sensitive hosts may fail even if local tests pass.
 
+## Compare a source distribution
+
+A wheel may ship a typing marker or data file that source installers
+cannot find in the corresponding source archive. Check both artifacts
+without building or importing the package.
+
+```sh
+python readcheck.py dist/example-1.0-py3-none-any.whl --sdist dist/example-1.0.tar.gz --source-root src
+```
+
+Use this command for a package in `src/example/`. Omit `--source-root src`
+for a package directly under the project root. The root is relative to
+the single top-level directory in the gzip TAR. That directory must match
+the wheel's distribution name (normalized) and version (exact), and contain
+`PKG-INFO`. Only regular files and directories are supported. The archive
+is read into memory with a 64 MiB uncompressed limit.
+
+Each installed `py.typed` and each resolved read present in the wheel
+gets a case-sensitive source path check. A directory read needs at least
+one file below it. Missing paths produce `sdist-missing` and exit 1.
+JSON adds `sdist_checked` separately from the wheel read count. A marker
+has a null line number and does not satisfy `--require-reads`.
+
+Confirm the source root before acting on findings. Generated files or
+custom path mappings may be absent by design. A match checks names only.
+To verify an actual source installation, build a wheel from your trusted
+source archive and test that wheel in a clean environment.
+
 ## What gets checked
 
 - Direct read_text() and read_bytes() calls on paths constructed with
