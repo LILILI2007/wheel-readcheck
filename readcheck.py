@@ -34,6 +34,18 @@ def symbol(node, aliases):
     return ""
 
 
+def anchor_root(anchor, source, layout):
+    if isinstance(anchor, ast.Name) and anchor.id in ("__package__", "__name__"):
+        return posixpath.dirname(source)
+    name = literal(anchor)
+    if not name or not all(part.isidentifier() for part in name.split(".")):
+        return None
+    path = name.replace(".", "/")
+    if path + ".py" in layout.members and path + "/__init__.py" not in layout.members:
+        return posixpath.dirname(path)
+    return path if name.split(".")[0] in layout.roots else None
+
+
 def files_root(call, source, layout):
     """Map a resources.files anchor to its directory in an installed wheel."""
     if not call.args and not call.keywords:
@@ -46,15 +58,32 @@ def files_root(call, source, layout):
         anchor = call.keywords[0].value
     else:
         return None
-    if isinstance(anchor, ast.Name) and anchor.id in ("__package__", "__name__"):
-        return posixpath.dirname(source)
-    name = literal(anchor)
-    if not name or not all(part.isidentifier() for part in name.split(".")):
+    return anchor_root(anchor, source, layout)
+
+
+def functional_target(call, api, source, layout):
+    anchor, *resources = call.args
+    if api == "pkgutil.get_data":
+        if len(resources) != 1:
+            return None
+        package = literal(anchor)
+        if isinstance(anchor, ast.Name) and anchor.id == "__package__":
+            base = posixpath.dirname(source)
+        elif package and package.split(".")[0] in layout.roots:
+            base = package.replace(".", "/")
+        else:
+            return None
+    else:
+        # Older text APIs accepted positional encoding and errors.
+        if (len(resources) > 1 and api.endswith("_text")
+                and not any(k.arg == "encoding" for k in call.keywords)):
+            return None
+        base = anchor_root(anchor, source, layout)
+    parts = [literal(part) for part in resources]
+    if base is None or any(not p or p.startswith("/") or "\\" in p
+                           or ".." in p.split("/") for p in parts):
         return None
-    path = name.replace(".", "/")
-    if path + ".py" in layout.members and path + "/__init__.py" not in layout.members:
-        return posixpath.dirname(path)
-    return path if name.split(".")[0] in layout.roots else None
+    return posixpath.normpath(posixpath.join(base, *parts))
 
 
 def resolve(node, source, aliases, layout, bindings):
@@ -181,19 +210,7 @@ def reads(tree, source, layout):
         if api in ("importlib.resources.read_text", "importlib.resources.read_binary",
                    "importlib.resources.open_text", "importlib.resources.open_binary",
                    "pkgutil.get_data") and len(call.args) >= 2:
-            anchor, resource = call.args[:2]
-            package = literal(anchor)
-            name = literal(resource)
-            base = None
-            if isinstance(anchor, ast.Name) and anchor.id == "__package__":
-                base = posixpath.dirname(source)
-            elif package and package.split(".")[0] in layout.roots:
-                base = package.replace(".", "/")
-            if (base and name and not name.startswith("/") and "\\" not in name
-                    and ".." not in name.split("/") and len(call.args) == 2):
-                yield Read(call.lineno, posixpath.normpath(posixpath.join(base, name)))
-            else:
-                yield Read(call.lineno, None)
+            yield Read(call.lineno, functional_target(call, api, source, layout))
             continue
         directory = isinstance(func, ast.Attribute) and func.attr == "iterdir"
         if directory or (isinstance(func, ast.Attribute) and func.attr in ("read_text", "read_bytes")):

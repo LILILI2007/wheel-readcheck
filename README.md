@@ -49,9 +49,14 @@ listed in the wheel. Case-sensitive hosts may fail even if local tests pass.
 - `.open()` on a resolved path and built-in `open(path)` with default
   mode or literal `r`, `rb` or `rt`. Write modes are ignored. A dynamic
   mode or expanded keyword arguments make the read unresolved.
-- Two-argument `pkgutil.get_data` and importlib.resources read_text,
-  read_binary, open_text and open_binary. Use a literal local package
-  name or `__package__` for package anchors.
+- Two-argument `pkgutil.get_data` with a literal local package name or
+  `__package__`. The importlib.resources functions read_text, read_binary,
+  open_text and open_binary also accept local module anchors and
+  `__name__` in the scanner. It checks multiple literal path components
+  as supported by [Python 3.13+](https://docs.python.org/3.13/library/importlib.resources.html),
+  e.g. `read_text(__package__, "messages", "hello.txt", encoding="utf-8")`.
+  Multi-component text reads without an explicit `encoding=` keyword
+  stay unresolved because older APIs used positional encoding arguments.
 - Literal `os.path.join` segments on a path anchored at
   `os.path.dirname(__file__)`. Also recognizes `os.path.abspath(__file__)`
   and module-level import aliases.

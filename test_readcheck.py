@@ -59,6 +59,38 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stderr)
         return json.loads(result.stdout) if result.stdout else None
 
+    def test_nested_text(self):
+        code = """from importlib.resources import read_text, open_text
+read_text(__package__, 'messages', 'hello.txt', encoding='utf-8')
+open_text(__name__, 'messages', 'bye.txt', encoding='ascii')
+"""
+        report = self.run_cli(build(self.root, code, {"samplekit/messages/bye.txt": "bye"}), 1)
+        self.assertEqual(report["checked"], 2)
+        self.assertEqual([f["target"] for f in report["findings"]], ["samplekit/messages/hello.txt"])
+
+    def test_nested_binary(self):
+        code = """import importlib_resources as r
+r.read_binary('samplekit.reader', 'a', 'b', 'c')
+r.open_binary(__name__, 'a/b', 'c')
+"""
+        report = inspect_wheel(build(self.root, "", {"samplekit/reader.py": code,
+                                                     "samplekit/a/b/c": b"ok"}))
+        self.assertEqual(report["checked"], 2)
+        self.assertFalse(report["findings"])
+
+    def test_ambiguous_resource_arguments(self):
+        code = """from importlib.resources import read_text, read_binary
+import pkgutil
+read_text(__package__, 'a.txt', 'ascii')
+read_binary(__package__, 'd', filename)
+read_binary(__package__, 'd', '/absolute')
+read_binary(__package__, 'd', '../escape')
+pkgutil.get_data(__package__, 'd', 'a')
+"""
+        report = inspect_wheel(build(self.root, code))
+        self.assertEqual(report["unresolved"], 5)
+        self.assertEqual(report["checked"], 0)
+
     def test_missing(self):
         result = self.run_cli(build(self.root, SAMPLE), 1)
         self.assertEqual(result["findings"], [dict(source="samplekit/__init__.py",
