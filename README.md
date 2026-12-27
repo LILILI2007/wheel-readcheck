@@ -88,8 +88,22 @@ def greeting():
 Readcheck follows simple name assignments in one statement block, including
 annotated assignments and paths built with pathlib or importlib.resources.
 Reassignment replaces the previous value. It can follow a path through a
-simple guard that raises or returns. It does not carry values into a nested
-block, another function, a comprehension or a lambda. Complex statements
+simple guard that raises or returns. In a single-manager
+`with importlib.resources.as_file(resource) as path:` block, it also
+tracks reads through the bound name. Entering the block alone does not
+count as a read. For example, the following checks messages/hello.txt.
+Directory support in [as_file](https://docs.python.org/3.14/library/importlib.resources.html)
+requires Python 3.12+ or a compatible backport.
+
+```python
+from importlib.resources import as_file, files
+
+with as_file(files(__package__) / "messages") as folder:
+    greeting = (folder / "hello.txt").read_text(encoding="utf-8")
+```
+
+Other bindings do not carry into nested blocks, another function,
+a comprehension or a lambda. Complex statements
 can clear known paths. Stored paths longer than 4096 characters are ignored.
 
 ## CI and limitations

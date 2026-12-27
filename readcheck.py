@@ -136,13 +136,22 @@ def resolve(node, source, aliases, layout, bindings):
 
 
 def local_paths(tree, source, aliases, layout):
-    """Record path values by use site. Never merge different suites or scopes."""
+    """Bind resolved paths to individual use sites in each statement block."""
     bindings = {}
     for parent in ast.walk(tree):
         for _, suite in ast.iter_fields(parent):
             if not isinstance(suite, list) or not suite or not isinstance(suite[0], ast.stmt):
                 continue
             known = {}
+            if isinstance(parent, ast.With) and len(parent.items) == 1:
+                item = parent.items[0]
+                call = item.context_expr
+                if (isinstance(item.optional_vars, ast.Name) and isinstance(call, ast.Call)
+                        and symbol(call.func, aliases) == "importlib.resources.as_file"
+                        and len(call.args) == 1 and not call.keywords):
+                    path = resolve(call.args[0], source, aliases, layout, bindings)
+                    if path is not None and len(path) <= 4096:
+                        known[item.optional_vars.id] = path
             for stmt in suite:
                 target = None
                 if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:

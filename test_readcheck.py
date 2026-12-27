@@ -59,6 +59,45 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stderr)
         return json.loads(result.stdout) if result.stdout else None
 
+    def test_as_file_directory(self):
+        code = """from importlib.resources import files, as_file
+def greeting():
+    resource = files(__package__) / 'messages'
+    with as_file(resource) as directory:
+        return (directory / 'hello.txt').read_text(encoding='utf-8')
+"""
+        report = self.run_cli(build(self.root, code), 1)
+        self.assertEqual(report["findings"][0]["target"], "samplekit/messages/hello.txt")
+        self.assertEqual(report["findings"][0]["line"], 5)
+        report = self.run_cli(build(self.root, code, {"samplekit/messages/hello.txt": "hi"}), 0)
+        self.assertEqual(report["checked"], 1)
+
+    def test_as_file_alias(self):
+        code = """import importlib_resources as r
+with r.as_file(r.files(__name__) / 'abc') as tmp:
+    tmp.read_bytes()
+    tmp = unknown()
+    tmp.read_bytes()
+tmp.read_bytes()
+"""
+        report = inspect_wheel(build(self.root, code))
+        self.assertEqual(report["checked"], 1)
+        self.assertEqual(report["unresolved"], 2)
+        self.assertEqual(report["findings"][0]["target"], "samplekit/abc")
+
+    def test_as_file_no_read(self):
+        code = """from importlib.resources import files, as_file
+with as_file(files(__package__) / 'unused') as path:
+    pass
+with other(files(__package__) / 'abc') as tmp:
+    tmp.read_bytes()
+with as_file(files(__package__) / 'abc') as tmp, other() as tmp:
+    tmp.read_bytes()
+"""
+        report = inspect_wheel(build(self.root, code))
+        self.assertEqual(report["checked"], 0)
+        self.assertEqual(report["unresolved"], 2)
+
     def test_nested_text(self):
         code = """from importlib.resources import read_text, open_text
 read_text(__package__, 'messages', 'hello.txt', encoding='utf-8')
