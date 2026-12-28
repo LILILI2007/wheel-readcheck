@@ -93,6 +93,34 @@ Use --require-reads to return exit 2 if nothing was checked. A missing or
 unparseable setup.py is an input error. Use this mode separately from
 --sdist and --source-root.
 
+## Require typing markers in a wheel
+
+A wheel can contain a top-level `py.typed` while leaving its import
+package unmarked. See [pywa #210](https://github.com/david-lev/pywa/issues/210)
+and the [typing distribution specification](https://typing.python.org/en/latest/spec/distributing.html).
+
+```sh
+python readcheck.py example-1.0-py3-none-any.whl --require-typed example --json
+```
+
+Use the dotted **import package** where the marker should live. Repeat
+the option for independent packages. For example, `--require-typed ns.tools`
+requires exactly `ns/tools/py.typed` after wheel installation paths are
+mapped. For regular packages one marker can cover subpackages recursively,
+so specify the intended marker owner. For a shared namespace choose the
+concrete subpackage. This is an exact file policy for inline typing.
+It does not infer package boundaries, test importability, read the marker
+or assess stub-only packages.
+
+* `marker-missing` means the requested file is absent. A misplaced
+  top-level marker is listed in alternatives if present.
+* `marker-case` means a case-insensitive match exists. In our Windows
+  test mypy 2.5.0 accepted PY.TYPED. Use exact case for portability.
+* JSON adds `markers_checked` for distinct requests. A marker is not a
+  resource read. Use with `--sdist` to check installed markers against
+  source paths as well. Source-only modes reject the option.
+
+
 ## Compare a source distribution
 
 A wheel may ship a typing marker or data file that source installers

@@ -413,6 +413,52 @@ class SourceTests(unittest.TestCase):
                 archive.addfile(item, io.BytesIO())
         return target
 
+    def test_required_marker(self):
+        report = inspect_wheel(self.wheel, require_typed=["samplekit", "samplekit"])
+        self.assertEqual(report["markers_checked"], 1)
+        self.assertFalse(report["findings"])
+
+    def test_required_root(self):
+        wheel = build(self.root, "", {"py.typed": ""})
+        self.assertFalse(inspect_wheel(wheel)["findings"])
+        row, = inspect_wheel(wheel, require_typed=["samplekit"])["findings"]
+        self.assertEqual(row["rule"], "marker-missing")
+        self.assertEqual(row["alternatives"], ["py.typed"])
+
+    def test_required_case(self):
+        wheel = build(self.root, "", {"samplekit/PY.TYPED": ""})
+        row, = inspect_wheel(wheel, require_typed=["samplekit"])["findings"]
+        self.assertEqual(row["rule"], "marker-case")
+        self.assertEqual(row["alternatives"], ["samplekit/PY.TYPED"])
+
+    def test_required_data(self):
+        wheel = build(self.root, "", {"samplekit-1.0.data/purelib/ns/pkg/py.typed": ""})
+        report = inspect_wheel(wheel, require_typed=["ns.pkg", "ns.other"])
+        self.assertEqual(report["markers_checked"], 2)
+        row, = report["findings"]
+        self.assertEqual(row["target"], "ns/other/py.typed")
+
+    def test_required_invalid(self):
+        for name in ("", ".a", "a..b", "a/b", "foo-bar", "..", "a "):
+            with self.assertRaises(ValueError):
+                inspect_wheel(self.wheel, require_typed=[name])
+
+    def test_required_with_source(self):
+        wheel = build(self.root, "", {"samplekit/py.typed": ""})
+        report = inspect_wheel(wheel, self.archive(), require_typed=["samplekit"])
+        self.assertEqual(report["sdist_checked"], 1)
+        self.assertEqual(report["findings"][0]["rule"], "sdist-missing")
+
+    def test_required_cli(self):
+        script = str(Path(__file__).with_name("readcheck.py"))
+        for flags in (["--sdist-links"], ["--setup-reads"], []):
+            proc = subprocess.run([sys.executable, "-I", script, self.wheel,
+                                   "--require-typed", "absent", *flags], capture_output=True)
+            self.assertEqual(proc.returncode, 2 if flags else 1)
+            if not flags:
+                self.assertIn(b"marker-missing", proc.stdout)
+
+
     def test_missing_marker(self):
         report = inspect_wheel(self.wheel, self.archive("samplekit/hello.txt"))
         self.assertEqual(report["sdist_checked"], 2)

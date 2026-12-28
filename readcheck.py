@@ -489,7 +489,16 @@ def inspect_setup(filename):
     return report
 
 
-def inspect_wheel(filename, sdist=None, source_root="."):
+def required_markers(packages):
+    targets = set()
+    for package in packages:
+        if not all(part.isidentifier() for part in package.split(".")):
+            raise ValueError("Expected a dotted import package name")
+        targets.add(package.replace(".", "/") + "/py.typed")
+    return sorted(targets)
+
+
+def inspect_wheel(filename, sdist=None, source_root=".", require_typed=()):
     report = dict(checked=0, unresolved=0, findings=[], skipped_sources=[])
     with zipfile.ZipFile(filename) as wheel:
         members = {}
@@ -535,6 +544,18 @@ def inspect_wheel(filename, sdist=None, source_root="."):
                     compare(source, None, source)
         layout = Layout({p.split("/")[0] for p in members if "/" in p}, members)
         folded = case_index(members)
+        if require_typed:
+            markers = required_markers(require_typed)
+            report["markers_checked"] = len(markers)
+            for target in markers:
+                if target in members:
+                    continue
+                alternatives = sorted(folded.get(target.casefold(), []))
+                if "py.typed" in members:
+                    alternatives.append("py.typed")
+                rule = "marker-case" if folded.get(target.casefold()) else "marker-missing"
+                report["findings"].append(dict(source=metadata[0] + "/WHEEL", line=None,
+                    target=target, rule=rule, alternatives=alternatives))
         directories = directory_cases = None
         budget = 64 * 1024 * 1024
         for source in sorted(members):
@@ -582,12 +603,16 @@ def main():
     modes.add_argument("--sdist", help="compare wheel resources and py.typed with a .tar.gz")
     parser.add_argument("--source-root", help="package parent inside sdist, e.g. src (default .)")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--require-typed", action="append", default=[], metavar="PACKAGE",
+                        help="require exact py.typed at a dotted import package (repeatable)")
     parser.add_argument("--require-reads", action="store_true",
                         help="exit 2 when no resource reads could be resolved")
     args = parser.parse_args()
     try:
         if args.source_root is not None and not args.sdist:
             parser.error("--source-root requires --sdist")
+        if args.require_typed and (args.sdist_links or args.setup_reads):
+            parser.error("--require-typed requires a wheel")
         root = "." if args.source_root is None else args.source_root
         if args.sdist_links:
             if args.require_reads:
@@ -596,7 +621,7 @@ def main():
         elif args.setup_reads:
             result = inspect_setup(args.wheel)
         else:
-            result = inspect_wheel(args.wheel, args.sdist, root)
+            result = inspect_wheel(args.wheel, args.sdist, root, args.require_typed)
     except (OSError, zipfile.BadZipFile, ValueError, RuntimeError, EOFError, zlib.error,
             tarfile.TarError, OverflowError) as exc:
         print(ascii(str(exc)), file=sys.stderr)
@@ -608,6 +633,8 @@ def main():
             location = "" if row["line"] is None else f":{row['line']}"
             print(f"{row['source']!a}{location} {row['rule']} {row['target']!a}",
                   ascii(row["alternatives"]))
+        if args.require_typed:
+            print("Marker checks:", result["markers_checked"])
         if args.sdist:
             print("Source checks:", result["sdist_checked"])
         print("Checked:", result["checked"], "Unresolved:", result["unresolved"],
