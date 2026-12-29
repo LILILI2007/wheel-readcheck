@@ -27,6 +27,44 @@ def build(folder, code, extras=None):
     return wheel
 
 
+class PartialMarkers(unittest.TestCase):
+    def check(self, files, names=("samplekit",)):
+        with tempfile.TemporaryDirectory() as folder:
+            return inspect_wheel(build(folder, "", files), require_partial=names)
+
+    def test_mapped_and_deduplicated(self):
+        prefix = "samplekit-1.0.data/platlib/samplekit-stubs/"
+        for newline in (b"\r\n", b"\n"):
+            result = self.check({prefix + "py.typed": b"partial" + newline,
+                                 prefix + "sub/mod.pyi": ""}, ["samplekit"] * 2)
+            self.assertEqual(result["partial_checked"], 1)
+            self.assertEqual(result["findings"], [])
+
+    def test_wrong_location_and_unrelated_stub(self):
+        result = self.check({"samplekit/py.typed": "partial\n",
+                             "other-stubs/py.typed": "partial\n",
+                             "samplekit-stubs/__init__.pyi": ""}, ["samplekit", "other"])
+        self.assertEqual([f["rule"] for f in result["findings"]],
+                         ["partial-no-stubs", "partial-missing"])
+
+    def test_bad_content(self):
+        for value in (b"", b"partial", b"PARTIAL\n", b"partial\n" * 5000):
+            result = self.check({"samplekit-stubs/py.typed": value})
+            self.assertEqual(result["findings"][0]["rule"], "partial-content")
+
+    def test_invalid_name(self):
+        for name in ("", "a.b", "../a", "a-stubs"):
+            with self.assertRaises(ValueError):
+                self.check({}, [name])
+
+    def test_conflicting_modes(self):
+        for mode in (["--setup-reads"], ["--sdist-links"], ["--compare-stubs", "ref"]):
+            result = subprocess.run([sys.executable, str(Path(__file__).with_name("readcheck.py")),
+                                     "archive", "--require-partial", "a", *mode], capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"usage:", result.stderr)
+
+
 class StubComparison(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

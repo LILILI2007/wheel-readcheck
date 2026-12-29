@@ -544,7 +544,31 @@ def compare_stubs(filename, baseline):
                 missing=sorted(expected - actual), extra=sorted(actual - expected))
 
 
-def inspect_wheel(filename, sdist=None, source_root=".", require_typed=()):
+def check_partial(wheel, info, members, packages, report):
+    roots = sorted(set(packages))
+    report["partial_checked"] = len(roots)
+    stub_roots = {path.split("/", 1)[0] for path in members
+                  if "/" in path and path.endswith(".pyi")}
+    for package in roots:
+        if not package.isidentifier():
+            raise ValueError("Expected a top-level import name for --require-partial")
+        root = package + "-stubs"
+        target = root + "/py.typed"
+        marker = members.get(target)
+        if marker is None:
+            rule = "partial-missing"
+        elif marker.file_size not in (8, 9) or wheel.read(marker) not in (
+                b"partial\n", b"partial\r\n"):
+            rule = "partial-content"
+        elif root not in stub_roots:
+            rule = "partial-no-stubs"
+        else:
+            continue
+        report["findings"].append(dict(source=info + "/WHEEL", line=None,
+            target=target, rule=rule, alternatives=[]))
+
+
+def inspect_wheel(filename, sdist=None, source_root=".", require_typed=(), require_partial=()):
     report = dict(checked=0, unresolved=0, findings=[], skipped_sources=[])
     with zipfile.ZipFile(filename) as wheel:
         info, members = wheel_layout(wheel)
@@ -569,6 +593,8 @@ def inspect_wheel(filename, sdist=None, source_root=".", require_typed=()):
                     compare(source, None, source)
         layout = Layout({p.split("/")[0] for p in members if "/" in p}, members)
         folded = case_index(members)
+        if require_partial:
+            check_partial(wheel, info, members, require_partial, report)
         if require_typed:
             markers = required_markers(require_typed)
             report["markers_checked"] = len(markers)
@@ -630,6 +656,8 @@ def main():
     modes.add_argument("--sdist", help="compare wheel resources and py.typed with a .tar.gz")
     parser.add_argument("--source-root", help="package parent inside sdist, e.g. src (default .)")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--require-partial", action="append", default=[], metavar="IMPORT",
+                        help="require partial marker and .pyi in IMPORT-stubs (repeatable)")
     parser.add_argument("--require-typed", action="append", default=[], metavar="PACKAGE",
                         help="require exact py.typed at a dotted import package (repeatable)")
     parser.add_argument("--require-reads", action="store_true",
@@ -639,7 +667,7 @@ def main():
         if args.source_root is not None and not args.sdist:
             parser.error("--source-root requires --sdist")
         if args.compare_stubs is not None:
-            if args.require_typed or args.require_reads:
+            if args.require_typed or args.require_partial or args.require_reads:
                 parser.error("use --compare-stubs without marker or resource checks")
             result = compare_stubs(args.wheel, args.compare_stubs)
             if args.json:
@@ -650,6 +678,8 @@ def main():
                     for path in result[label]:
                         print(label, ascii(path))
             return int(bool(result["missing"] or result["extra"]))
+        if args.require_partial and (args.sdist_links or args.setup_reads):
+            parser.error("--require-partial requires a wheel")
         if args.require_typed and (args.sdist_links or args.setup_reads):
             parser.error("--require-typed requires a wheel")
         root = "." if args.source_root is None else args.source_root
@@ -660,7 +690,8 @@ def main():
         elif args.setup_reads:
             result = inspect_setup(args.wheel)
         else:
-            result = inspect_wheel(args.wheel, args.sdist, root, args.require_typed)
+            result = inspect_wheel(args.wheel, args.sdist, root, args.require_typed,
+                                   args.require_partial)
     except (OSError, zipfile.BadZipFile, ValueError, RuntimeError, EOFError, zlib.error,
             tarfile.TarError, OverflowError) as exc:
         print(ascii(str(exc)), file=sys.stderr)
@@ -674,6 +705,8 @@ def main():
                   ascii(row["alternatives"]))
         if args.require_typed:
             print("Marker checks:", result["markers_checked"])
+        if args.require_partial:
+            print("Partial stub checks:", result["partial_checked"])
         if args.sdist:
             print("Source checks:", result["sdist_checked"])
         print("Checked:", result["checked"], "Unresolved:", result["unresolved"],

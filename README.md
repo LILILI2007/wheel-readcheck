@@ -149,6 +149,30 @@ or assess stub-only packages.
   source paths as well. Source-only modes reject the option.
 
 
+## Check partial stub packages
+
+Use this only when you intend a stub distribution to let type checkers
+fall back to the runtime package for missing modules. In a Windows test
+with Pyright 1.1.414, omitting the marker or shipping an empty file led
+to an unresolved import. With the marker, Pyright caught a bad argument
+in the same example. Mypy 2.5.0 caught it in all three cases.
+
+```sh
+python readcheck.py example_stubs-1.0-py3-none-any.whl --require-partial example --json
+```
+
+Pass the top-level import name without the suffix. Repeat for multiple
+roots. JSON counts distinct requests in `partial_checked`. Each root
+reports the first failing check in order.
+
+* `partial-missing` indicates no exact `example-stubs/py.typed` after path mapping.
+* `partial-content` requires exactly `partial` followed by LF or CRLF.
+* `partial-no-stubs` means no `.pyi` file anywhere under `example-stubs/`.
+
+This policy follows the [typing specification](https://typing.python.org/en/latest/spec/distributing.html#partial-stub-packages).
+It does not validate stub syntax or nested namespace markers. Use it
+in wheel mode, optionally with `--sdist` for source path checks only.
+
 ## Compare a source distribution
 
 A wheel may ship a typing marker or data file that source installers
