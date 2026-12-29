@@ -93,6 +93,34 @@ Use --require-reads to return exit 2 if nothing was checked. A missing or
 unparseable setup.py is an input error. Use this mode separately from
 --sdist and --source-root.
 
+## Compare type stubs across platform wheels
+
+One build can omit stubs shipped by another build of the same release.
+See [Numba #10687](https://github.com/numba/numba/issues/10687) and
+[OR-Tools #5527](https://github.com/google/or-tools/issues/5527).
+Choose a trusted wheel with the intended stub set as the reference.
+
+```sh
+python -I readcheck.py windows.whl --compare-stubs linux.whl --json
+```
+
+The first argument is the candidate. On the CPython 3.11 x86-64 wheels
+for Numba 0.66.0 from PyPI, the manylinux reference had 13 stub paths
+and the Windows wheel had zero.
+
+* Exit 0 means identical sets of case-sensitive `.pyi` paths.
+* Exit 1 means differences. JSON includes counts (`reference` and
+  `current`) and sorted lists (`missing` and `extra`) relative to
+  the reference. Review intentional platform differences separately.
+* Exit 2 covers input errors including an empty reference stub set,
+  the same file twice, different .dist-info directory names or duplicate
+  installed paths.
+
+This standalone mode compares ZIP member names after mapping purelib
+and platlib. It ignores metadata entries and other .data destinations.
+It does not inspect file contents, validate tags or run resource and
+marker checks. Run those checks separately.
+
 ## Require typing markers in a wheel
 
 A wheel can contain a top-level `py.typed` while leaving its import

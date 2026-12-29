@@ -4,6 +4,7 @@ import ast
 import gzip
 import io
 import json
+import os
 import posixpath
 import re
 import sys
@@ -498,35 +499,59 @@ def required_markers(packages):
     return sorted(targets)
 
 
+def wheel_layout(wheel):
+    members = {}
+    metadata = []
+    for item in wheel.infolist():
+        if item.is_dir():
+            continue
+        path = item.filename
+        pieces = path.split("/")
+        if any(p in ("", ".", "..") for p in pieces) or "\\" in path:
+            raise ValueError("Invalid wheel path")
+        if pieces[0].endswith(".dist-info"):
+            if pieces[1:] == ["WHEEL"]:
+                metadata.append(pieces[0])
+            continue
+        if pieces[0].endswith(".data"):
+            if len(pieces) < 3 or pieces[1] not in ("purelib", "platlib"):
+                continue
+            path = "/".join(pieces[2:])
+        if path in members:
+            raise ValueError("Duplicate installed path")
+        members[path] = item
+    if len(metadata) != 1:
+        raise ValueError("Expected one .dist-info/WHEEL")
+    return metadata[0], members
+
+
+def compare_stubs(filename, baseline):
+    if os.path.samefile(filename, baseline):
+        raise ValueError("Use a separate reference wheel")
+
+    def inventory(path):
+        with zipfile.ZipFile(path) as wheel:
+            info, members = wheel_layout(wheel)
+            return info, {name for name in members if name.endswith(".pyi")}
+
+    expected_info, expected = inventory(baseline)
+    info, actual = inventory(filename)
+    if info != expected_info:
+        raise ValueError("Expected matching .dist-info directory names")
+    if not expected:
+        raise ValueError("Reference contains no .pyi files")
+    return dict(reference=len(expected), current=len(actual),
+                missing=sorted(expected - actual), extra=sorted(actual - expected))
+
+
 def inspect_wheel(filename, sdist=None, source_root=".", require_typed=()):
     report = dict(checked=0, unresolved=0, findings=[], skipped_sources=[])
     with zipfile.ZipFile(filename) as wheel:
-        members = {}
-        metadata = []
-        for item in wheel.infolist():
-            if item.is_dir():
-                continue
-            path = item.filename
-            pieces = path.split("/")
-            if any(p in ("", ".", "..") for p in pieces) or "\\" in path:
-                raise ValueError("Invalid wheel path")
-            if pieces[0].endswith(".dist-info"):
-                if pieces[1:] == ["WHEEL"]:
-                    metadata.append(pieces[0])
-                continue
-            if pieces[0].endswith(".data"):
-                if len(pieces) < 3 or pieces[1] not in ("purelib", "platlib"):
-                    continue
-                path = "/".join(pieces[2:])
-            if path in members:
-                raise ValueError("Duplicate installed path")
-            members[path] = item
-        if len(metadata) != 1:
-            raise ValueError("Expected one .dist-info/WHEEL")
+        info, members = wheel_layout(wheel)
         sources = None
         source_dirs = None
         if sdist is not None:
-            sources = source_paths(sdist, metadata[0][:-len(".dist-info")], source_root)
+            sources = source_paths(sdist, info[:-len(".dist-info")], source_root)
             report["sdist_checked"] = 0
 
             def compare(source, line, target, directory=False):
@@ -554,7 +579,7 @@ def inspect_wheel(filename, sdist=None, source_root=".", require_typed=()):
                 if "py.typed" in members:
                     alternatives.append("py.typed")
                 rule = "marker-case" if folded.get(target.casefold()) else "marker-missing"
-                report["findings"].append(dict(source=metadata[0] + "/WHEEL", line=None,
+                report["findings"].append(dict(source=info + "/WHEEL", line=None,
                     target=target, rule=rule, alternatives=alternatives))
         directories = directory_cases = None
         budget = 64 * 1024 * 1024
@@ -596,6 +621,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", metavar="ARCHIVE")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--compare-stubs", metavar="REFERENCE",
+                       help="compare installed .pyi paths with a reference wheel")
     modes.add_argument("--sdist-links", action="store_true",
                        help="check symbolic links inside a source .tar.gz")
     modes.add_argument("--setup-reads", action="store_true",
@@ -611,6 +638,18 @@ def main():
     try:
         if args.source_root is not None and not args.sdist:
             parser.error("--source-root requires --sdist")
+        if args.compare_stubs is not None:
+            if args.require_typed or args.require_reads:
+                parser.error("use --compare-stubs without marker or resource checks")
+            result = compare_stubs(args.wheel, args.compare_stubs)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print("Reference stubs", result["reference"], "current", result["current"])
+                for label in ("missing", "extra"):
+                    for path in result[label]:
+                        print(label, ascii(path))
+            return int(bool(result["missing"] or result["extra"]))
         if args.require_typed and (args.sdist_links or args.setup_reads):
             parser.error("--require-typed requires a wheel")
         root = "." if args.source_root is None else args.source_root

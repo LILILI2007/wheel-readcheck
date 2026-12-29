@@ -27,6 +27,57 @@ def build(folder, code, extras=None):
     return wheel
 
 
+class StubComparison(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.path = "samplekit/api.pyi"
+        self.ref = build(self.root, "", {self.path: ""}).rename(self.root / "ref.whl")
+
+    def check(self, code, extras, *options):
+        current = build(self.root, "invalid python!", extras)
+        proc = subprocess.run([sys.executable, "-I", Path(__file__).with_name("readcheck.py"),
+                               current, "--compare-stubs", self.ref, "--json", *options],
+                              capture_output=True)
+        self.assertEqual(proc.returncode, code, proc.stderr)
+        self.assertNotIn(b"Traceback", proc.stderr)
+        return json.loads(proc.stdout) if proc.stdout else None
+
+    def test_mapped(self):
+        for kind in ("purelib", "platlib"):
+            self.check(0, {f"samplekit-1.0.data/{kind}/{self.path}": "different"})
+
+    def test_swap(self):
+        result = self.check(1, {"samplekit/API.pyi": ""})
+        self.assertEqual(result, dict(reference=1, current=1, missing=[self.path],
+                                      extra=["samplekit/API.pyi"]))
+
+    def test_not_installed(self):
+        result = self.check(1, {"samplekit-1.0.data/scripts/api.pyi": "",
+                                "samplekit-1.0.dist-info/demo.pyi": ""})
+        self.assertEqual(result["current"], 0)
+
+    def test_duplicate(self):
+        self.check(2, {self.path: "", "samplekit-1.0.data/purelib/" + self.path: ""})
+
+    def test_wrong_release(self):
+        with zipfile.ZipFile(self.ref, "w") as ref:
+            ref.writestr("samplekit-2.0.dist-info/WHEEL", "")
+            ref.writestr(self.path, "")
+        self.check(2, {})
+
+    def test_empty_reference(self):
+        with zipfile.ZipFile(self.ref, "w") as ref:
+            ref.writestr("samplekit-1.0.dist-info/WHEEL", "")
+        self.check(2, {})
+
+    def test_incompatible(self):
+        self.check(2, {}, "--require-reads")
+        self.check(2, {}, "--require-typed", "samplekit")
+        self.check(2, {}, "--sdist-links")
+
+
 SAMPLE = """from importlib.resources import files
 def greeting():
     return files(__package__).joinpath("hello.txt").read_text()
