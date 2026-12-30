@@ -709,7 +709,10 @@ def check_partial(wheel, info, members, packages, report):
             target=target, rule=rule, alternatives=[]))
 
 
-def inspect_wheel(filename, sdist=None, source_root=".", require_typed=(), require_partial=()):
+def inspect_wheel(filename, sdist=None, source_root=".", require_typed=(), require_partial=(),
+                  sdist_stubs=False):
+    if sdist_stubs and sdist is None:
+        raise ValueError("--sdist-stubs requires --sdist")
     report = dict(checked=0, unresolved=0, findings=[], skipped_sources=[])
     with zipfile.ZipFile(filename) as wheel:
         info, members = wheel_layout(wheel)
@@ -732,6 +735,19 @@ def inspect_wheel(filename, sdist=None, source_root=".", require_typed=(), requi
             for source in sorted(members):
                 if posixpath.basename(source) == "py.typed":
                     compare(source, None, source)
+            if sdist_stubs:
+                stubs = sorted(path for path in members if path.endswith(".pyi"))
+                if not stubs:
+                    raise ValueError("Wheel contains no .pyi files")
+                report["sdist_stubs_checked"] = len(stubs)
+                report["sdist_checked"] += len(stubs)
+                by_case = case_index(sources)
+                for path in stubs:
+                    if path not in sources:
+                        alternatives = by_case.get(path.casefold(), [])
+                        report["findings"].append(dict(
+                            source=path, line=None, target=path, alternatives=alternatives,
+                            rule="sdist-stub-case" if alternatives else "sdist-stub-missing"))
         layout = Layout({p.split("/")[0] for p in members if "/" in p}, members)
         folded = case_index(members)
         if require_partial:
@@ -801,6 +817,8 @@ def main():
     modes.add_argument("--setup-reads", action="store_true",
                         help="check root setup.py reads in a source .tar.gz instead of a wheel")
     modes.add_argument("--sdist", help="compare wheel resources and py.typed with a .tar.gz")
+    parser.add_argument("--sdist-stubs", action="store_true",
+                        help="also require wheel .pyi paths in the source distribution")
     parser.add_argument("--source-root", help="package parent inside sdist, e.g. src (default .)")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--require-partial", action="append", default=[], metavar="IMPORT",
@@ -811,6 +829,8 @@ def main():
                         help="exit 2 when no resource reads could be resolved")
     args = parser.parse_args()
     try:
+        if args.sdist_stubs and not args.sdist:
+            parser.error("--sdist-stubs requires --sdist")
         if args.source_root is not None and not args.sdist:
             parser.error("--source-root requires --sdist")
         if args.require_script:
@@ -875,7 +895,7 @@ def main():
             result = inspect_setup(args.wheel)
         else:
             result = inspect_wheel(args.wheel, args.sdist, root, args.require_typed,
-                                   args.require_partial)
+                                   args.require_partial, args.sdist_stubs)
     except (OSError, zipfile.BadZipFile, ValueError, RuntimeError, EOFError, zlib.error,
             tarfile.TarError, OverflowError) as exc:
         print(ascii(str(exc)), file=sys.stderr)
@@ -893,6 +913,8 @@ def main():
             print("Partial stub checks:", result["partial_checked"])
         if args.sdist:
             print("Source checks:", result["sdist_checked"])
+        if args.sdist_stubs:
+            print("Source stub checks:", result["sdist_stubs_checked"])
         print("Checked:", result["checked"], "Unresolved:", result["unresolved"],
               "Skipped sources:", ascii(result["skipped_sources"]))
     if result["skipped_sources"] or (args.require_reads and not result["checked"]):

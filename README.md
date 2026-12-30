@@ -279,6 +279,30 @@ custom path mappings may be absent by design. A match checks names only.
 To verify an actual source installation, build a wheel from your trusted
 source archive and test that wheel in a clean environment.
 
+### Check that source builds can include the same type stubs
+
+An sdist may retain `py.typed` while dropping a package's type declarations.
+See [Reflex #8448](https://github.com/reflex-dev/reflex/issues/8448).
+For stubs maintained alongside the source code, use a wheel built directly
+from the checkout as the reference.
+
+~~~sh
+python -I readcheck.py dist/example-1.0-py3-none-any.whl --sdist dist/example-1.0.tar.gz --source-root src --sdist-stubs --json
+~~~
+
+Each installed wheel path ending in `.pyi` must exist under the selected
+source root. The JSON count `sdist_stubs_checked` is included in
+`sdist_checked`. A missing path gives `sdist-stub-missing`. If only the
+case differs, `sdist-stub-case` lists alternatives. Both exit 1. Omitting
+`--sdist` or using a wheel with no stubs gives exit 2.
+
+In a setuptools 84.2.1 test, `global-exclude *.pyi` in MANIFEST.in removed
+the stub from the sdist and its rebuilt wheel while the direct wheel kept
+it. Check your manifest and rebuild both artifacts if a stub is missing.
+This check compares paths only. Extra source stubs are allowed. For stubs
+generated during a build, use `--compare-stubs` on the rebuilt and direct
+wheels instead.
+
 ## What gets checked
 
 - Direct read_text() and read_bytes() calls on paths constructed with

@@ -681,6 +681,31 @@ class SourceTests(unittest.TestCase):
                 self.assertIn(b"marker-missing", proc.stdout)
 
 
+    def test_source_stub_paths(self):
+        wheel = build(self.root, "", {"samplekit/py.typed": "", "samplekit/sub/a.pyi": "",
+                                      "samplekit-1.0.data/purelib/samplekit/b.pyi": ""})
+        source = self.archive("src/samplekit/py.typed", "src/samplekit/B.pyi")
+        self.assertFalse(inspect_wheel(wheel, source, "src")["findings"])
+        report = inspect_wheel(wheel, source, "src", sdist_stubs=True)
+        self.assertEqual(report["sdist_stubs_checked"], 2)
+        self.assertEqual(report["sdist_checked"], 3)
+        case, missing = report["findings"]
+        self.assertEqual(case["rule"], "sdist-stub-case")
+        self.assertEqual(case["alternatives"], ["samplekit/B.pyi"])
+        self.assertEqual(missing["rule"], "sdist-stub-missing")
+        self.assertEqual(missing["target"], "samplekit/sub/a.pyi")
+        source = self.archive("samplekit/py.typed", "samplekit/sub/a.pyi", "samplekit/b.pyi")
+        self.assertFalse(inspect_wheel(wheel, source, sdist_stubs=True)["findings"])
+
+    def test_source_stub_guard(self):
+        with self.assertRaises(ValueError):
+            inspect_wheel(self.wheel, sdist_stubs=True)
+        with self.assertRaises(ValueError):
+            inspect_wheel(self.wheel, self.archive("samplekit/py.typed"), sdist_stubs=True)
+        cmd = [sys.executable, "-I", str(Path(__file__).with_name("readcheck.py")),
+               str(self.wheel), "--sdist-stubs"]
+        self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 2)
+
     def test_missing_marker(self):
         report = inspect_wheel(self.wheel, self.archive("samplekit/hello.txt"))
         self.assertEqual(report["sdist_checked"], 2)
