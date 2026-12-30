@@ -27,6 +27,54 @@ def build(folder, code, extras=None):
     return wheel
 
 
+class LicenseFiles(unittest.TestCase):
+    def check(self, fields, texts=None, version="2.4"):
+        from readcheck import inspect_licenses
+        info = "samplekit-1.0.dist-info/"
+        files = {info + "METADATA": f"Metadata-Version: {version}\r\n{fields}"}
+        files.update({info + "licenses/" + k: v for k, v in (texts or {}).items()})
+        with tempfile.TemporaryDirectory() as folder:
+            return inspect_licenses(build(folder, "", files))
+
+    def test_nested_and_repeated(self):
+        self.assertEqual(self.check(
+            "License-File: LICENSE\r\nlicense-file: third/漏 notice\nLicense-File: LICENSE",
+            {"third/漏 notice": "text", "LICENSE": "other"}, "2.5"),
+            {"checked": 2, "findings": []})
+
+    def test_body_not_headers(self):
+        result = self.check("\nLicense-File: LICENSE")
+        self.assertEqual(result["findings"][0]["rule"], "no-license-declaration")
+
+    def test_multiple_failures(self):
+        result = self.check("License-File: A\nLicense-File: B\nLicense-File: C",
+                            {"a": "ok", "B": b"\xff", "C": "\ufeff \n"})
+        self.assertEqual([r["rule"] for r in result["findings"]],
+                         ["missing-license", "invalid-license-utf8", "empty-license"])
+
+    def test_reject_paths(self):
+        for value in ("", "a//b", "/root", "a/../b", "a\\b", "C:/b"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.check("License-File: " + value)
+
+    def test_symlink_is_not_text(self):
+        from readcheck import inspect_licenses
+        with tempfile.TemporaryDirectory() as folder:
+            info = "samplekit-1.0.dist-info/"
+            wheel = build(folder, "", {info + "METADATA": "Metadata-Version: 2.4\nLicense-File: A"})
+            link = zipfile.ZipInfo(info + "licenses/A")
+            link.external_attr = 0o120777 << 16
+            with zipfile.ZipFile(wheel, "a") as archive:
+                archive.writestr(link, "some-file")
+            with self.assertRaises(ValueError):
+                inspect_licenses(wheel)
+
+    def test_reject_ambiguous_version(self):
+        for version in ("2.3", "2.4\nMetadata-Version: 2.5", "2.X"):
+            with self.assertRaises(ValueError):
+                self.check("", version=version)
+
+
 class PartialMarkers(unittest.TestCase):
     def check(self, files, names=("samplekit",)):
         with tempfile.TemporaryDirectory() as folder:

@@ -34,6 +34,25 @@ Add the file to the package data in your build configuration, rebuild and
 rerun. For a case finding, compare the spelling against the alternatives
 listed in the wheel. Case-sensitive hosts may fail even if local tests pass.
 
+## Require declared license texts
+
+```sh
+python readcheck.py dist/example-1.0-py3-none-any.whl --require-license-files --json
+```
+
+Use this standalone policy if your builds should ship license texts following
+[PEP 639](https://peps.python.org/pep-0639/). For 2.x metadata from 2.4 onward,
+each distinct License-File header must name a nonblank UTF-8 file under
+`.dist-info/licenses/`, preserving case and nested directories. For example,
+`License-File: vendor/COPYING` needs `.dist-info/licenses/vendor/COPYING`.
+
+Exit 0 means all checks passed. Exit 1 reports missing declarations (this
+policy requires at least one), missing files, empty text or invalid UTF-8.
+Exit 2 indicates an input problem such as older metadata, unsafe paths or
+a METADATA or declared file larger than 8 MiB. The report includes relative
+paths and omits file contents. This mode skips resource checks. It cannot
+tell whether the texts are legally sufficient or cover all dependencies.
+
 ## Check symbolic links in a source distribution
 
 A README can appear in a file listing but point outside the package.

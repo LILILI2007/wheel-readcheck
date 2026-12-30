@@ -525,6 +525,63 @@ def wheel_layout(wheel):
     return metadata[0], members
 
 
+def inspect_licenses(filename):
+    """Enforce an opt-in policy on PEP 639 wheel headers and text."""
+    from email.parser import HeaderParser
+
+    with zipfile.ZipFile(filename) as wheel:
+        info, _ = wheel_layout(wheel)
+        prefix = info + "/licenses/"
+        metadata = info + "/METADATA"
+        files = {}
+        for item in wheel.infolist():
+            path = item.filename
+            if path == metadata or (path.startswith(prefix) and not item.is_dir()):
+                if item.orig_filename != path or path in files:
+                    raise ValueError("Ambiguous license or metadata path")
+                files[path] = item
+
+        def read(path):
+            if (files[path].external_attr >> 16) & 0o170000 not in (0, 0o100000):
+                raise ValueError("Expected regular metadata and license files")
+            if files[path].file_size > 8 * 1024 * 1024:
+                raise ValueError("Metadata or license exceeds 8 MiB")
+            return wheel.read(files[path]).decode("utf-8")
+
+        if metadata not in files:
+            raise ValueError("Missing METADATA")
+        headers = HeaderParser().parsestr(read(metadata))
+        versions = headers.get_all("Metadata-Version", [])
+        if headers.defects or len(versions) != 1 or not re.fullmatch(r"2\.[0-9]+", versions[0]):
+            raise ValueError("Expected well-formed 2.x metadata")
+        if int(versions[0][2:]) < 4:
+            raise ValueError("License checks require Metadata-Version 2.4 or newer")
+        targets = set()
+        for raw in headers.get_all("License-File", []):
+            target = re.sub(r"\r?\n(?=[ \t])", "", raw).strip()
+            if (any(part in ("", ".", "..") for part in target.split("/"))
+                    or "\\" in target or re.match("[A-Za-z]:", target)
+                    or any(ord(c) < 32 for c in target)):
+                raise ValueError("Invalid License-File path")
+            targets.add(target)
+        findings = []
+        if not targets:
+            findings.append({"rule": "no-license-declaration", "target": None})
+        for target in sorted(targets):
+            path = prefix + target
+            if path not in files:
+                rule = "missing-license"
+            else:
+                try:
+                    if read(path).lstrip("\ufeff").strip():
+                        continue
+                    rule = "empty-license"
+                except UnicodeDecodeError:
+                    rule = "invalid-license-utf8"
+            findings.append({"rule": rule, "target": target})
+        return {"checked": len(targets), "findings": findings}
+
+
 def compare_stubs(filename, baseline):
     if os.path.samefile(filename, baseline):
         raise ValueError("Use a separate reference wheel")
@@ -647,6 +704,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", metavar="ARCHIVE")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--require-license-files", action="store_true",
+                       help="require declared PEP 639 license texts in a wheel")
     modes.add_argument("--compare-stubs", metavar="REFERENCE",
                        help="compare installed .pyi paths with a reference wheel")
     modes.add_argument("--sdist-links", action="store_true",
@@ -666,6 +725,17 @@ def main():
     try:
         if args.source_root is not None and not args.sdist:
             parser.error("--source-root requires --sdist")
+        if args.require_license_files:
+            if args.require_typed or args.require_partial or args.require_reads:
+                parser.error("use --require-license-files alone or with --json")
+            result = inspect_licenses(args.wheel)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                for row in result["findings"]:
+                    print(row["rule"], ascii(row["target"]))
+                print("License files checked:", result["checked"])
+            return int(bool(result["findings"]))
         if args.compare_stubs is not None:
             if args.require_typed or args.require_partial or args.require_reads:
                 parser.error("use --compare-stubs without marker or resource checks")
