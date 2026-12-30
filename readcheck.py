@@ -525,6 +525,40 @@ def wheel_layout(wheel):
     return metadata[0], members
 
 
+def inspect_extensions(filename, modules):
+    """Check the installed paths for this interpreter without loading binaries."""
+    from importlib.machinery import EXTENSION_SUFFIXES
+
+    if not EXTENSION_SUFFIXES:
+        raise ValueError("Interpreter has no extension suffixes")
+    with zipfile.ZipFile(filename) as wheel:
+        _, members = wheel_layout(wheel)
+    report = dict(checked=0, suffixes=list(EXTENSION_SUFFIXES), matches=[], findings=[])
+    for module in sorted(set(modules)):
+        if not all(part.isidentifier() for part in module.split(".")):
+            raise ValueError("Expected a dotted extension module name")
+        report["checked"] += 1
+        stem = module.replace(".", "/")
+        stems = (stem + "/__init__", stem)
+        selected = next((base + suffix for base in stems for suffix in EXTENSION_SUFFIXES
+                         if base + suffix in members), None)
+        if selected is not None:
+            if members[selected].file_size:
+                report["matches"].append(dict(module=module, path=selected))
+            else:
+                report["findings"].append(dict(module=module, rule="empty-extension",
+                                               path=selected, alternatives=[]))
+            continue
+        alternatives = sorted(path for path in members
+                              if path.lower().endswith((".pyd", ".so"))
+                              and any(path.startswith(base + ".") and "/" not in path[len(base):]
+                                      for base in stems))
+        rule = "extension-suffix" if alternatives else "missing-extension"
+        report["findings"].append(dict(module=module, rule=rule, path=None,
+                                       alternatives=alternatives))
+    return report
+
+
 def inspect_licenses(filename):
     """Enforce an opt-in policy on PEP 639 wheel headers and text."""
     from email.parser import HeaderParser
@@ -704,6 +738,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", metavar="ARCHIVE")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--require-extension", action="append", metavar="IMPORT",
+                       help="require an extension path for this interpreter (repeatable)")
     modes.add_argument("--require-license-files", action="store_true",
                        help="require declared PEP 639 license texts in a wheel")
     modes.add_argument("--compare-stubs", metavar="REFERENCE",
@@ -725,6 +761,21 @@ def main():
     try:
         if args.source_root is not None and not args.sdist:
             parser.error("--source-root requires --sdist")
+        if args.require_extension:
+            if args.require_typed or args.require_partial or args.require_reads:
+                parser.error("use --require-extension alone or with --json")
+            result = inspect_extensions(args.wheel, args.require_extension)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print("Interpreter suffixes:", ascii(result["suffixes"]))
+                for row in result["matches"]:
+                    print("found", ascii(row["module"]), ascii(row["path"]))
+                for row in result["findings"]:
+                    print(row["rule"], ascii(row["module"]),
+                          ascii(row["path"] or row["alternatives"]))
+                print("Extensions checked:", result["checked"])
+            return int(bool(result["findings"]))
         if args.require_license_files:
             if args.require_typed or args.require_partial or args.require_reads:
                 parser.error("use --require-license-files alone or with --json")

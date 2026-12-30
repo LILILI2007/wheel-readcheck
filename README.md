@@ -34,6 +34,34 @@ Add the file to the package data in your build configuration, rebuild and
 rerun. For a case finding, compare the spelling against the alternatives
 listed in the wheel. Case-sensitive hosts may fail even if local tests pass.
 
+## Require native extension paths
+
+An optional accelerator can disappear behind a pure Python fallback.
+Cross-builds can also disagree about target tags and extension filenames
+(see [setuptools #5360](https://github.com/pypa/setuptools/issues/5360)).
+Run this check **with the target Python** on each CI runner, for example
+with CPython 3.11 on Windows x64 for this wheel:
+
+```sh
+python readcheck.py pyyaml-6.0.3-cp311-cp311-win_amd64.whl --require-extension yaml._yaml --json
+```
+
+Repeat the flag for each required dotted name. Use this mode separately
+from other checks. It looks for a native package initializer first, then
+a native module, in the order of the running interpreter's
+[extension suffixes](https://docs.python.org/3/library/importlib.html#importlib.machinery.EXTENSION_SUFFIXES).
+It includes relocated purelib and platlib files. JSON lists the suffixes,
+matching paths and findings. Exit 0 means every requested name matched a
+nonempty entry. Exit 1 indicates a missing extension, a nearby .so or .pyd
+with a different suffix, or an empty first match. Exit 2 indicates an input
+or usage error. Rebuild for the intended interpreter if suffixes differ.
+Renaming a binary cannot fix an incompatible ABI.
+
+This checks case-sensitive archive paths only. It does not infer a target
+from the wheel filename, inspect machine code, check loader dependencies,
+model import shadowing or prove that an import succeeds. Follow with an
+installation and import test for trusted builds.
+
 ## Require declared license texts
 
 ```sh

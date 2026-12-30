@@ -27,6 +27,49 @@ def build(folder, code, extras=None):
     return wheel
 
 
+class Extensions(unittest.TestCase):
+    def check(self, files, *names):
+        from readcheck import inspect_extensions
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            with patch("importlib.machinery.EXTENSION_SUFFIXES", [".cpython-311-linux.so", ".abi3.so", ".so"]):
+                return inspect_extensions(build(folder, "", files), names)
+
+    def test_relocated_and_package(self):
+        report = self.check({"samplekit-1.0.data/platlib/samplekit/_core.abi3.so": "x",
+                             "fast/__init__.so": "y"}, "fast", "samplekit._core", "fast")
+        self.assertEqual(report["checked"], 2)
+        self.assertEqual(report["findings"], [])
+        self.assertEqual(report["matches"][1]["path"], "samplekit/_core.abi3.so")
+
+    def test_first_suffix_wins(self):
+        report = self.check({"a.cpython-311-linux.so": "", "a.so": "x"}, "a")
+        self.assertEqual(report["findings"][0]["rule"], "empty-extension")
+
+    def test_nearby_and_missing(self):
+        report = self.check({"a.cp310-win_amd64.pyd": "x", "a.b/c.so": "x",
+                             "b.py": "x", "samplekit-1.0.data/scripts/b.so": "x"}, "b", "a")
+        a, b = report["findings"]
+        self.assertEqual(a["alternatives"], ["a.cp310-win_amd64.pyd"])
+        self.assertEqual(a["rule"], "extension-suffix")
+        self.assertEqual(b["rule"], "missing-extension")
+
+    def test_cli(self):
+        from importlib.machinery import EXTENSION_SUFFIXES
+        with tempfile.TemporaryDirectory() as folder:
+            wheel = build(folder, "", {"fast" + EXTENSION_SUFFIXES[0]: "x"})
+            def run(*args):
+                return subprocess.run([sys.executable, str(Path(__file__).with_name("readcheck.py")),
+                                       str(wheel), "--require-extension", *args],
+                                      capture_output=True, text=True)
+            self.assertEqual(run("fast").returncode, 0)
+            result = run("fast", "--require-extension", "missing", "--json")
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stdout)["checked"], 2)
+            for args in [("../bad",), ("fast", "--require-reads"), ("fast", "--sdist-links")]:
+                self.assertEqual(run(*args).returncode, 2)
+
+
 class LicenseFiles(unittest.TestCase):
     def check(self, fields, texts=None, version="2.4"):
         from readcheck import inspect_licenses
