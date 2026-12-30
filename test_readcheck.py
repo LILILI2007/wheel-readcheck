@@ -27,6 +27,48 @@ def build(folder, code, extras=None):
     return wheel
 
 
+class Scripts(unittest.TestCase):
+    def check(self, entries, files=None, names=("Go",)):
+        from readcheck import inspect_scripts
+        extras = dict(files or {})
+        if entries is not None:
+            extras["samplekit-1.0.dist-info/entry_points.txt"] = entries
+        with tempfile.TemporaryDirectory() as folder:
+            return inspect_scripts(build(folder, "", extras), names)
+
+    def test_groups(self):
+        result = self.check("[console_scripts]\nGo = samplekit : run.main [cli]\n"
+                            "[gui_scripts]\ngo=ns.tool:main\n",
+                            {"samplekit-1.0.data/purelib/ns/tool.py": "raise Exception"},
+                            ("Go", "go", "Go"))
+        self.assertEqual(result["checked"], 2)
+        self.assertEqual([r["path"] for r in result["matches"]],
+                         ["samplekit/__init__.py", "ns/tool.py"])
+
+    def test_excluded_data(self):
+        result = self.check("[console_scripts]\nGo=cli:main",
+                            {"samplekit-1.0.data/data/cli.py": "", "cli.pyi": ""})
+        self.assertEqual(result["findings"][0]["rule"], "missing-script-module")
+
+    def test_missing(self):
+        for entries in [None, "[console_scripts]\ngo=samplekit:main", "[plugins]\nGo=samplekit"]:
+            self.assertEqual(self.check(entries)["findings"][0]["rule"], "missing-script")
+
+    def test_ambiguous(self):
+        data = "[console_scripts]\nGo=a:b\n[gui_scripts]\nGo=c:d"
+        self.assertEqual(self.check(data)["findings"][0]["rule"], "ambiguous-script")
+
+    def test_invalid_target(self):
+        for target in ["cli", "cli:", ".cli:main", "cli:bad-name", "cli:main()"]:
+            result = self.check("[console_scripts]\nGo=" + target)
+            self.assertEqual(result["findings"][0]["rule"], "invalid-script-target")
+
+    def test_malformed(self):
+        for data in ["[DEFAULT]\nGo=a:b", "no section", "[gui_scripts]\nGo=a:b\nGo=b:c"]:
+            with self.assertRaises(ValueError):
+                self.check(data)
+
+
 class Extensions(unittest.TestCase):
     def check(self, files, *names):
         from readcheck import inspect_extensions

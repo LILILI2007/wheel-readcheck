@@ -34,6 +34,36 @@ Add the file to the package data in your build configuration, rebuild and
 rerun. For a case finding, compare the spelling against the alternatives
 listed in the wheel. Case-sensitive hosts may fail even if local tests pass.
 
+## Check installed command targets
+
+A wheel can install successfully and create a launcher even when its
+target module is missing. Check the command names you promise to users:
+
+~~~sh
+python readcheck.py dist/example-1.0-py3-none-any.whl --require-script example --json
+~~~
+
+Repeat --require-script for more commands. Use this mode separately
+from other checks. Exit 0 means all requested names matched, 1 means
+findings, 2 means an input or usage error. The check looks up each
+case-sensitive name in console_scripts and gui_scripts in the wheel's
+entry_points.txt (UTF-8, up to 1 MiB).
+
+* missing-script means neither group declares it. Check your build metadata.
+* ambiguous-script means both groups declare the same command.
+* invalid-script-target means the module or attribute is absent or
+  contains a component that is not a Python identifier.
+* missing-script-module means the target path is absent. Check the built
+  package list and whether the module was excluded from the wheel.
+
+The check considers module and package paths for .py, .pyc and the
+current interpreter's extension suffixes, including relocated purelib
+and platlib files. Use a matching interpreter. Extras are ignored.
+Use only for commands targeting modules shipped in this wheel.
+Dependency-provided modules and custom importers can cause false alarms.
+File presence does not verify parent imports, bytecode compatibility,
+function existence or runtime behavior. Nothing from the wheel is run.
+
 ## Require native extension paths
 
 An optional accelerator can disappear behind a pure Python fallback.

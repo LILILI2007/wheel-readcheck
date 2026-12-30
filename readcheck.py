@@ -525,6 +525,56 @@ def wheel_layout(wheel):
     return metadata[0], members
 
 
+def inspect_scripts(filename, commands):
+    """Resolve requested launcher modules against this wheel only."""
+    import configparser
+    from importlib.machinery import EXTENSION_SUFFIXES
+
+    parser = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+    parser.optionxform = str
+    with zipfile.ZipFile(filename) as wheel:
+        info, members = wheel_layout(wheel)
+        entries = [item for item in wheel.infolist()
+                   if item.filename == info + "/entry_points.txt"]
+        if len(entries) > 1 or (entries and entries[0].file_size > 1024 * 1024):
+            raise ValueError("Duplicate or oversized entry_points.txt")
+        if entries:
+            try:
+                parser.read_string(wheel.read(entries[0]).decode("utf-8"))
+            except configparser.Error:
+                raise ValueError("Cannot parse entry_points.txt") from None
+            if parser.defaults():
+                raise ValueError("Unexpected defaults in entry_points.txt")
+
+    report = dict(checked=0, matches=[], findings=[])
+    for name in sorted(set(commands)):
+        if not name.strip():
+            raise ValueError("Expected a nonempty command")
+        report["checked"] += 1
+        groups = [g for g in ("console_scripts", "gui_scripts")
+                  if parser.has_option(g, name)]
+        if len(groups) != 1:
+            rule = "ambiguous-script" if groups else "missing-script"
+            report["findings"].append(dict(command=name, rule=rule))
+            continue
+        group = groups[0]
+        value = parser.get(group, name).partition("[")[0]
+        module, _, attr = (part.strip() for part in value.partition(":"))
+        if not all(p.isidentifier() for p in module.split(".") + attr.split(".")):
+            report["findings"].append(dict(command=name, rule="invalid-script-target"))
+            continue
+        stem = module.replace(".", "/")
+        path = next((base + ext for base in (stem + "/__init__", stem)
+                     for ext in [*EXTENSION_SUFFIXES, ".py", ".pyc"]
+                     if base + ext in members), None)
+        row = dict(command=name, group=group, module=module)
+        if path is None:
+            report["findings"].append(dict(row, rule="missing-script-module"))
+        else:
+            report["matches"].append(dict(row, path=path))
+    return report
+
+
 def inspect_extensions(filename, modules):
     """Check the installed paths for this interpreter without loading binaries."""
     from importlib.machinery import EXTENSION_SUFFIXES
@@ -738,6 +788,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", metavar="ARCHIVE")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--require-script", action="append", metavar="COMMAND",
+                       help="require a console or GUI entry and module in this wheel (repeatable)")
     modes.add_argument("--require-extension", action="append", metavar="IMPORT",
                        help="require an extension path for this interpreter (repeatable)")
     modes.add_argument("--require-license-files", action="store_true",
@@ -761,6 +813,17 @@ def main():
     try:
         if args.source_root is not None and not args.sdist:
             parser.error("--source-root requires --sdist")
+        if args.require_script:
+            if args.require_typed or args.require_partial or args.require_reads:
+                parser.error("use --require-script alone or with --json")
+            result = inspect_scripts(args.wheel, args.require_script)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                for row in result["findings"]:
+                    print(row["rule"], ascii(row["command"]), ascii(row.get("module")))
+                print("Scripts checked:", result["checked"])
+            return int(bool(result["findings"]))
         if args.require_extension:
             if args.require_typed or args.require_partial or args.require_reads:
                 parser.error("use --require-extension alone or with --json")
