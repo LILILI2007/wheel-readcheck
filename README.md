@@ -34,6 +34,35 @@ Add the file to the package data in your build configuration, rebuild and
 rerun. For a case finding, compare the spelling against the alternatives
 listed in the wheel. Case-sensitive hosts may fail even if local tests pass.
 
+## Check packaged Alembic migrations
+
+An editable install can hide a missing migration directory. Check the
+built wheel using the installed script directory and the revision ID
+you expect to ship. Neither a database nor Alembic is needed for this scan.
+
+~~~sh
+python -I readcheck.py dist/example-1.0-py3-none-any.whl --alembic-root pkg/migrations --alembic-head b002 --json
+~~~
+
+Use the full revision ID from your release sources. Without a pinned
+head, dropping the last revision may leave a valid but outdated chain.
+Repeat the optional head flag for branches. Additional heads are allowed.
+JSON reports the number of distinct revisions, heads and findings.
+
+* Exit 0 means the declared graph passed the checks.
+* Exit 1 flags missing env.py, no revision scripts, missing parents,
+  duplicate revision IDs, cycles or an expected ID absent from the heads.
+* Exit 2 signals invalid input or incomplete analysis, including unsupported
+  declarations and limits of 2 MiB per script and 32 MiB total.
+
+This reads direct versions/*.py files with conventional module-level
+literal revision and down_revision assignments, including annotations
+and merge tuples. Non-null depends_on declarations are unsupported.
+The scan never runs scripts. It cannot evaluate runtime changes, check
+alembic.ini, resolve custom version locations or validate SQL. Include
+env.py and the complete versions directory in package data, rebuild,
+then test upgrades on a disposable database.
+
 ## Check a Vite client build
 
 A wheel can contain JS and CSS while omitting a hidden manifest, a lazy

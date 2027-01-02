@@ -28,6 +28,46 @@ def build(folder, code, extras=None):
     return wheel
 
 
+class MigrationTests(unittest.TestCase):
+    def scan(self, files, heads=(), env=True):
+        from readcheck import inspect_alembic
+        extras = {"pkg/m/versions/" + name + ".py": data for name, data in files.items()}
+        if env:
+            extras["pkg/m/env.py"] = "raise RuntimeError()"
+        with tempfile.TemporaryDirectory() as folder:
+            return inspect_alembic(build(folder, "", extras), "pkg/m/", heads)
+
+    def test_merge(self):
+        files = {"base": "revision: str='a'; down_revision=None; raise RuntimeError()",
+                 "b": "revision='b'; down_revision='a'",
+                 "c": "revision='c'; down_revision='a'",
+                 "__init__": "", ".#backup": ""}
+        self.assertEqual(self.scan(files, ["b", "c"])["findings"], [])
+        files["merge"] = "revision='d'; down_revision=('b','c'); depends_on=None"
+        result = self.scan(files, ["b"])
+        self.assertEqual(result["heads"], ["d"])
+        self.assertEqual(result["findings"][0]["rule"], "expected-head")
+
+    def test_missing(self):
+        self.assertEqual([f["rule"] for f in self.scan({}, env=False)["findings"]],
+                         ["missing-env", "missing-revisions"])
+        result = self.scan({"b": "revision='b'; down_revision='a'"})
+        self.assertEqual(result["findings"][0]["target"], "a")
+
+    def test_cycle_and_duplicate(self):
+        a = "revision='a'; down_revision='b'"
+        result = self.scan({"a": a, "copy": a, "b": "revision='b'; down_revision='a'"})
+        self.assertEqual([f["rule"] for f in result["findings"]],
+                         ["duplicate-revision", "revision-cycle"])
+
+    def test_unsupported(self):
+        for data in ("", "?", "revision=get_id(); down_revision=None",
+                     "revision='x'; down_revision=None; depends_on='z'",
+                     "revision='x'; down_revision=[1]", "revision='a'; revision='b'; down_revision=None"):
+            with self.assertRaises(ValueError):
+                self.scan({"a": data})
+
+
 class ViteTests(unittest.TestCase):
     def scan(self, content=None, files=(), **options):
         from readcheck import inspect_vite

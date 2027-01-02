@@ -709,6 +709,90 @@ def check_partial(wheel, info, members, packages, report):
             target=target, rule=rule, alternatives=[]))
 
 
+def migration_ids(data, path):
+    """Read conventional module-level declarations without loading a revision."""
+    values = {}
+    try:
+        tree = ast.parse(data)
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target = node.targets[0]
+            elif isinstance(node, ast.AnnAssign):
+                target = node.target
+            else:
+                continue
+            if not isinstance(target, ast.Name) or target.id not in (
+                    "revision", "down_revision", "depends_on"):
+                continue
+            if target.id in values:
+                raise ValueError
+            values[target.id] = ast.literal_eval(node.value)
+        rev = values["revision"]
+        parents = values["down_revision"]
+        if values.get("depends_on") is not None:
+            raise ValueError
+        if parents is None:
+            parents = ()
+        elif isinstance(parents, str):
+            parents = (parents,)
+        if not isinstance(parents, (tuple, list)) or not all(
+                isinstance(v, str) and v for v in (rev, *parents)):
+            raise ValueError
+        return rev, tuple(parents)
+    except (KeyError, ValueError, TypeError, RecursionError, SyntaxError) as exc:
+        raise ValueError(f"Unsupported migration declarations in {path!a}") from exc
+
+
+def inspect_alembic(filename, root, required=()):
+    from graphlib import CycleError, TopologicalSorter
+
+    root = root.removesuffix("/")
+    if "\\" in root or any(p in ("", ".", "..") for p in root.split("/")) or "" in required:
+        raise ValueError("Expected an installed migration directory and nonempty head IDs")
+    env = root + "/env.py"
+    prefix = root + "/versions/"
+    findings = []
+    revisions = {}
+    sources = {}
+    budget = 32 * 1024 * 1024
+    with zipfile.ZipFile(filename) as wheel:
+        _, members = wheel_layout(wheel)
+        if env not in members:
+            findings.append(dict(rule="missing-env", source=None, target=env))
+        for path in sorted(members):
+            if not path.startswith(prefix):
+                continue
+            name = path[len(prefix):]
+            if "/" in name or not name.endswith(".py") or name.startswith(("__init__", ".#")):
+                continue
+            item = members[path]
+            if item.file_size > min(budget, 2 * 1024 * 1024):
+                raise ValueError("Migration scan limit exceeded")
+            budget -= item.file_size
+            rev, parents = migration_ids(wheel.read(item), path)
+            if rev in revisions:
+                findings.append(dict(rule="duplicate-revision", source=path, target=rev))
+                continue
+            sources[rev] = path
+            revisions[rev] = parents
+    if not revisions:
+        findings.append(dict(rule="missing-revisions", source=None, target=prefix))
+    heads = set(revisions)
+    for rev, parents in revisions.items():
+        heads.difference_update(parents)
+        for parent in parents:
+            if parent not in revisions:
+                findings.append(dict(rule="missing-parent", source=sources[rev], target=parent))
+    try:
+        TopologicalSorter(revisions).prepare()
+    except CycleError as exc:
+        cycle = exc.args[1]
+        findings.append(dict(rule="revision-cycle", source=sources[cycle[0]], target=cycle))
+    for rev in sorted(set(required) - heads):
+        findings.append(dict(rule="expected-head", source=None, target=rev))
+    return dict(revisions=len(revisions), heads=sorted(heads), findings=findings)
+
+
 def inspect_vite(filename, root, manifest=".vite/manifest.json", entries=()):
     """Check a Vite client manifest using installed wheel paths only."""
     def path(value):
@@ -1018,6 +1102,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", metavar="ARCHIVE")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--alembic-root", metavar="DIR", help="installed Alembic script directory")
+    parser.add_argument("--alembic-head", action="append", metavar="ID",
+                        help="require a specific Alembic head (repeatable)")
     modes.add_argument("--vite-root", metavar="DIR", help="installed Vite output directory")
     parser.add_argument("--vite-manifest", metavar="PATH", help="manifest relative to --vite-root")
     parser.add_argument("--vite-entry", action="append", metavar="KEY",
@@ -1067,6 +1154,19 @@ def main():
             parser.error("--jinja-entry requires --jinja-root")
         if args.vite_root is None and (args.vite_manifest is not None or args.vite_entry):
             parser.error("--vite-manifest and --vite-entry require --vite-root")
+        if args.alembic_head and args.alembic_root is None:
+            parser.error("--alembic-head requires --alembic-root")
+        if args.alembic_root is not None:
+            if args.require_typed or args.require_partial or args.require_reads:
+                parser.error("use --alembic-root separately from Python checks")
+            result = inspect_alembic(args.wheel, args.alembic_root, args.alembic_head or [])
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                for row in result["findings"]:
+                    print(row["rule"], ascii(row["source"]), ascii(row["target"]))
+                print("Revisions:", result["revisions"], "Heads:", ascii(result["heads"]))
+            return int(bool(result["findings"]))
         if args.vite_root is not None:
             if args.require_typed or args.require_partial or args.require_reads:
                 parser.error("use --vite-root separately from Python checks")
