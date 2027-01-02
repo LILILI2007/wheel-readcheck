@@ -709,6 +709,76 @@ def check_partial(wheel, info, members, packages, report):
             target=target, rule=rule, alternatives=[]))
 
 
+def inspect_jinja(filename, root, entries):
+    """Follow default Jinja loader references without importing or rendering the app."""
+    try:
+        from jinja2 import Environment, TemplateSyntaxError, nodes
+    except ImportError as exc:
+        raise ValueError("Install Jinja2 3.1 for --jinja-root") from exc
+
+    root = root.removesuffix("/")
+    if not entries or "\\" in root or any(p in ("", ".", "..") for p in root.split("/")):
+        raise ValueError("Expected an installed directory and at least one template entry")
+    env = Environment()
+    report = dict(templates=0, checked=0, dynamic=[], findings=[])
+    pending = deque()
+    seen = set()
+    budget = 32 * 1024 * 1024
+    with zipfile.ZipFile(filename) as wheel:
+        _, members = wheel_layout(wheel)
+        folded = case_index(members)
+
+        def follow(source, line, choices, optional=False):
+            report["checked"] += 1
+            targets = []
+            for name in choices:
+                parts = name.split("/")
+                if "\\" in name or ".." in parts or "\0" in name:
+                    raise ValueError("Unsupported Jinja template path " + ascii(name))
+                target = root + "/" + "/".join(p for p in parts if p not in ("", "."))
+                if target in members:
+                    if target not in seen:
+                        seen.add(target)
+                        pending.append(target)
+                    return
+                targets.append(target)
+            if not optional:
+                alternatives = sorted({p for name in targets for p in folded.get(name.casefold(), [])})
+                report["findings"].append(dict(source=source, line=line, targets=targets,
+                    rule="template-case" if alternatives else "template-missing",
+                    alternatives=alternatives))
+
+        for name in sorted(set(entries)):
+            if not name:
+                raise ValueError("Empty template entry")
+            follow(None, None, [name])
+        while pending:
+            path = pending.popleft()
+            item = members[path]
+            if item.file_size > min(budget, 2 * 1024 * 1024) or report["templates"] >= 4096:
+                raise ValueError("Template scan limit exceeded")
+            budget -= item.file_size
+            report["templates"] += 1
+            try:
+                tree = env.parse(wheel.read(item).decode("utf8"), name=path)
+                refs = tree.find_all((nodes.Include, nodes.Extends, nodes.Import, nodes.FromImport))
+                for ref in refs:
+                    expr = ref.template
+                    include = isinstance(ref, nodes.Include)
+                    values = [expr]
+                    if include and isinstance(expr, (nodes.List, nodes.Tuple)):
+                        values = expr.items
+                    if not all(isinstance(v, nodes.Const) and isinstance(v.value, str) for v in values):
+                        report["dynamic"].append(dict(source=path, line=ref.lineno))
+                        continue
+                    follow(path, ref.lineno, [v.value for v in values], include and ref.ignore_missing)
+            except TemplateSyntaxError as exc:
+                raise ValueError(f"Template syntax error in {path!a} at line {exc.lineno}") from exc
+            except RecursionError as exc:
+                raise ValueError("Template nesting too deep") from exc
+    return report
+
+
 def check_source_trees(members, sources, roots, report):
     from bisect import bisect_left
 
@@ -843,6 +913,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", metavar="ARCHIVE")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--jinja-root", metavar="DIR",
+                       help="follow Jinja references under an installed wheel directory")
+    parser.add_argument("--jinja-entry", action="append", metavar="NAME",
+                        help="template name relative to --jinja-root (repeatable)")
     modes.add_argument("--require-script", action="append", metavar="COMMAND",
                        help="require a console or GUI entry and module in this wheel (repeatable)")
     modes.add_argument("--require-extension", action="append", metavar="IMPORT",
@@ -876,6 +950,22 @@ def main():
             parser.error("--sdist-stubs requires --sdist")
         if args.source_root is not None and not args.sdist:
             parser.error("--source-root requires --sdist")
+        if args.jinja_entry and args.jinja_root is None:
+            parser.error("--jinja-entry requires --jinja-root")
+        if args.jinja_root is not None:
+            if args.require_typed or args.require_partial or args.require_reads or not args.jinja_entry:
+                parser.error("use --jinja-root with --jinja-entry and optionally --json")
+            result = inspect_jinja(args.wheel, args.jinja_root, args.jinja_entry)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                for row in result["findings"]:
+                    print(row["rule"], ascii(row["source"]), row["line"],
+                          ascii(row["targets"]), ascii(row["alternatives"]))
+                for row in result["dynamic"]:
+                    print("dynamic", ascii(row["source"]), row["line"])
+                print("Templates:", result["templates"], "Checks:", result["checked"])
+            return 2 if result["dynamic"] else int(bool(result["findings"]))
         if args.require_script:
             if args.require_typed or args.require_partial or args.require_reads:
                 parser.error("use --require-script alone or with --json")

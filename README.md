@@ -9,7 +9,7 @@ the target package or unpacks its files to disk.
 
 Download the source ZIP from Releases and extract it. Copy readcheck.py
 anywhere. Use Python 3.9+ with syntax support for the package you inspect.
-No third-party dependencies.
+Only the optional Jinja check needs a third-party package.
 
 ```sh
 python readcheck.py dist/example-1.0-py3-none-any.whl
@@ -33,6 +33,43 @@ The expected exit code is 1. The finding points to the read site:
 Add the file to the package data in your build configuration, rebuild and
 rerun. For a case finding, compare the spelling against the alternatives
 listed in the wheel. Case-sensitive hosts may fail even if local tests pass.
+
+## Check Jinja templates
+
+A wheel can ship index.html but omit a nested include, causing a
+[render failure after installation](https://github.com/david2069/franklinwh-direct-connect-bridge/issues/153).
+In a virtual environment, install the optional parser and give the
+installed template directory and one or more root-relative entry names.
+
+```sh
+python -m pip install "Jinja2>=3.1.6,<4"
+python -I readcheck.py dist/example-1.0-py3-none-any.whl --jinja-root pkg/templates --jinja-entry index.html --json
+```
+
+If index.html contains `{% include 'partials/sidebar.html' %}`, check
+for `pkg/templates/partials/sidebar.html` in the wheel. With setuptools,
+include the nested path in package data (for example
+`pkg = ["templates/*.html", "templates/partials/*.html"]` under
+`[tool.setuptools.package-data]`), rebuild and rerun the check.
+
+Repeat `--jinja-entry` for other pages. Readcheck parses each reachable
+template once, following literal extends, include, import and from-import
+names. Include lists and tuples select the first exact match. An absent
+optional include with `ignore missing` is allowed. JSON reports template
+and reference counts (`templates` and `checked`, including entry checks),
+`findings` with candidate targets and case alternatives, and `dynamic` sites.
+
+* Exit 0 means all statically checked references resolved or were optional.
+* Exit 1 indicates missing or case-mismatched required templates.
+* Exit 2 takes precedence for dynamic names (including mixed lists),
+  invalid paths, syntax or decoding errors, missing Jinja or limits
+  (2 MiB per template, 32 MiB total, 4096 templates).
+
+Use default Jinja syntax, UTF-8 and one case-sensitive loader root.
+Custom extensions, loader overrides and parent traversal are unsupported.
+No rendering occurs. Even references in inactive branches are checked,
+and cycles terminate without diagnosing recursive rendering. Install
+Jinja before running the unit suite to include the template tests.
 
 ## Check installed command targets
 

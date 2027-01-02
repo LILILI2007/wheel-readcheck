@@ -1,3 +1,4 @@
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -618,6 +619,44 @@ open(os.path.join(os.path.dirname(__file__), 'local'))
 """))
         self.assertEqual((result["checked"], result["unresolved"]), (1, 4))
         self.assertEqual(result["findings"][0]["target"], "samplekit/local")
+
+
+@unittest.skipUnless(importlib.util.find_spec("jinja2"), "optional Jinja2 not installed")
+class TemplateTests(unittest.TestCase):
+    def check(self, files, code, *args):
+        with tempfile.TemporaryDirectory() as root:
+            wheel = build(root, "raise RuntimeError()", {"pkg/t/" + k: v for k, v in files.items()})
+            proc = subprocess.run([sys.executable, Path(__file__).with_name("readcheck.py"),
+                                   wheel, "--json", "--jinja-root", "pkg/t", *args],
+                                  capture_output=True)
+            self.assertEqual(proc.returncode, code, proc.stderr)
+            return json.loads(proc.stdout) if proc.stdout else None
+
+    def test_graph(self):
+        report = self.check({
+            "a": "{% extends 'base' %}{% import 'm' as m %}{% from 'm' import hello %}",
+            "base": "{% include ['none', './b', 'later'] %}{% include 'opt' ignore missing %}",
+            "b": "{% include 'a' %}", "later": "{% invalid %}",
+            "m": "x\n{% include 'sub/item' %}", "sub/Item": ""
+        }, 1, "--jinja-entry", "a", "--jinja-entry", "b")
+        self.assertEqual(report["templates"], 4)
+        row, = report["findings"]
+        self.assertEqual(row, dict(source="pkg/t/m", line=2, rule="template-case",
+                                   targets=["pkg/t/sub/item"], alternatives=["pkg/t/sub/Item"]))
+
+    def test_optional_and_fallback(self):
+        self.check({"a": "{% include 'opt' ignore missing %}"}, 0, "--jinja-entry", "a")
+        report = self.check({"a": "{% include ['x', 'y'] %}"}, 1, "--jinja-entry", "a")
+        self.assertEqual(report["findings"][0]["targets"], ["pkg/t/x", "pkg/t/y"])
+        report = self.check({}, 1, "--jinja-entry", "index")
+        self.assertEqual(report["findings"][0]["rule"], "template-missing")
+
+    def test_incomplete(self):
+        report = self.check({"a": "{% include variable %}"}, 2, "--jinja-entry", "a")
+        self.assertEqual(report["dynamic"], [dict(source="pkg/t/a", line=1)])
+        for text in ("{% include '../bad' %}", "{% broken %}", b"\xff"):
+            self.assertIsNone(self.check({"a": text}, 2, "--jinja-entry", "a"))
+        self.assertIsNone(self.check({}, 2))
 
 
 class SourceTests(unittest.TestCase):
