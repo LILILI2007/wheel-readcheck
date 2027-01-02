@@ -681,6 +681,36 @@ class SourceTests(unittest.TestCase):
                 self.assertIn(b"marker-missing", proc.stdout)
 
 
+    def test_partial_source_tree(self):
+        wheel = build(self.root, DIRECTORY, {
+            "samplekit/data/a": "", "samplekit/data/sub/b": "", "samplekit/data/sub/c": "",
+            "samplekit/data-old/x": "", "samplekit-1.0.data/purelib/samplekit/etc/d": ""})
+        source = self.archive("src/samplekit/data/a", "src/samplekit/data/sub/B")
+        self.assertFalse(inspect_wheel(wheel, source, "src")["findings"])
+        result = inspect_wheel(wheel, source, "src", sdist_trees=[
+            "samplekit/data/", "samplekit/data/sub", "samplekit/data", "samplekit/etc"])
+        self.assertEqual(result["sdist_tree_checked"], 4)
+        self.assertEqual(result["sdist_checked"], 5)
+        case, missing, mapped = result["findings"]
+        self.assertEqual(case["rule"], "sdist-tree-case")
+        self.assertEqual(case["alternatives"], ["samplekit/data/sub/B"])
+        self.assertEqual(missing["rule"], "sdist-tree-missing")
+        self.assertEqual(missing["target"], "samplekit/data/sub/c")
+        self.assertEqual(mapped["target"], "samplekit/etc/d")
+
+    def test_source_tree_guard(self):
+        source = self.archive("samplekit/hello.txt", "samplekit/py.typed")
+        for root in ("", "/", ".", "..", "/abs", "a//b", "a\\b", "samplekit/hello.txt",
+                     "SampleKit", "samplekit/nothing", "samplekit//"):
+            with self.subTest(root=root), self.assertRaises(ValueError):
+                inspect_wheel(self.wheel, source, sdist_trees=["samplekit", root])
+        with self.assertRaises(ValueError):
+            inspect_wheel(self.wheel, sdist_trees=["samplekit"])
+        script = Path(__file__).with_name("readcheck.py")
+        proc = subprocess.run([sys.executable, script, self.wheel, "--sdist-tree", "samplekit"],
+                              capture_output=True)
+        self.assertEqual(proc.returncode, 2)
+
     def test_source_stub_paths(self):
         wheel = build(self.root, "", {"samplekit/py.typed": "", "samplekit/sub/a.pyi": "",
                                       "samplekit-1.0.data/purelib/samplekit/b.pyi": ""})

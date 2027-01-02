@@ -279,6 +279,36 @@ custom path mappings may be absent by design. A match checks names only.
 To verify an actual source installation, build a wheel from your trusted
 source archive and test that wheel in a clean environment.
 
+### Catch a partially packaged directory
+
+A directory read can still succeed when one template goes missing.
+Use the direct wheel as a reference and compare every installed file
+under one or more data directories with the matching source archive.
+
+~~~sh
+python readcheck.py dist/example-1.0-py3-none-any.whl --sdist dist/example-1.0.tar.gz --source-root src --sdist-tree example/templates --sdist-tree example/static --json
+~~~
+
+Give each directory relative to the installed package parent, without
+the source root. Use exact case and forward slashes. A trailing slash
+is optional. Each directory must contain at least one wheel file or the
+command exits 2. This catches misspelled selectors. Overlapping trees
+count each file once within this check. JSON includes
+`sdist_tree_checked` in the total `sdist_checked`. Existing read, marker
+and stub checks run independently and may report the same path.
+
+A missing file produces `sdist-tree-missing`. A case-only mismatch
+produces `sdist-tree-case` with alternative paths. Both exit 1.
+The comparison checks names only, even for files loaded dynamically.
+It cannot detect files absent from both artifacts. Generated files can
+cause intentional differences. Choose directories that should ship
+unchanged from the source tree.
+
+Tested with setuptools 84.2.1 and two HTML templates. Excluding just
+one in MANIFEST.in left both in the direct wheel but only one in the
+wheel rebuilt from the sdist. The directory read check passed while
+the tree check reported the omitted template.
+
 ### Check that source builds can include the same type stubs
 
 An sdist may retain `py.typed` while dropping a package's type declarations.

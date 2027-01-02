@@ -709,8 +709,45 @@ def check_partial(wheel, info, members, packages, report):
             target=target, rule=rule, alternatives=[]))
 
 
+def check_source_trees(members, sources, roots, report):
+    from bisect import bisect_left
+
+    paths = sorted(members)
+    prefixes = set()
+    for root in roots:
+        root = root.removesuffix("/")
+        if "\\" in root or any(part in ("", ".", "..") for part in root.split("/")):
+            raise ValueError("Expected a relative installed directory")
+        prefixes.add(root + "/")
+
+    folded = case_index(sources)
+    checked = 0
+    previous = None
+    for prefix in sorted(prefixes):
+        start = bisect_left(paths, prefix)
+        if start == len(paths) or not paths[start].startswith(prefix):
+            raise ValueError("No wheel files under " + ascii(prefix))
+        if previous and prefix.startswith(previous):
+            continue
+        previous = prefix
+        for index in range(start, len(paths)):
+            path = paths[index]
+            if not path.startswith(prefix):
+                break
+            checked += 1
+            if path not in sources:
+                alternatives = folded.get(path.casefold(), [])
+                report["findings"].append(dict(
+                    source=path, line=None, target=path, alternatives=alternatives,
+                    rule="sdist-tree-case" if alternatives else "sdist-tree-missing"))
+    report["sdist_tree_checked"] = checked
+    report["sdist_checked"] += checked
+
+
 def inspect_wheel(filename, sdist=None, source_root=".", require_typed=(), require_partial=(),
-                  sdist_stubs=False):
+                  sdist_stubs=False, sdist_trees=()):
+    if sdist_trees and sdist is None:
+        raise ValueError("--sdist-tree requires --sdist")
     if sdist_stubs and sdist is None:
         raise ValueError("--sdist-stubs requires --sdist")
     report = dict(checked=0, unresolved=0, findings=[], skipped_sources=[])
@@ -735,6 +772,8 @@ def inspect_wheel(filename, sdist=None, source_root=".", require_typed=(), requi
             for source in sorted(members):
                 if posixpath.basename(source) == "py.typed":
                     compare(source, None, source)
+            if sdist_trees:
+                check_source_trees(members, sources, sdist_trees, report)
             if sdist_stubs:
                 stubs = sorted(path for path in members if path.endswith(".pyi"))
                 if not stubs:
@@ -817,6 +856,8 @@ def main():
     modes.add_argument("--setup-reads", action="store_true",
                         help="check root setup.py reads in a source .tar.gz instead of a wheel")
     modes.add_argument("--sdist", help="compare wheel resources and py.typed with a .tar.gz")
+    parser.add_argument("--sdist-tree", action="append", default=[], metavar="DIR",
+                        help="require every wheel path under installed DIR in the sdist (repeatable)")
     parser.add_argument("--sdist-stubs", action="store_true",
                         help="also require wheel .pyi paths in the source distribution")
     parser.add_argument("--source-root", help="package parent inside sdist, e.g. src (default .)")
@@ -829,6 +870,8 @@ def main():
                         help="exit 2 when no resource reads could be resolved")
     args = parser.parse_args()
     try:
+        if args.sdist_tree and not args.sdist:
+            parser.error("--sdist-tree requires --sdist")
         if args.sdist_stubs and not args.sdist:
             parser.error("--sdist-stubs requires --sdist")
         if args.source_root is not None and not args.sdist:
@@ -895,7 +938,7 @@ def main():
             result = inspect_setup(args.wheel)
         else:
             result = inspect_wheel(args.wheel, args.sdist, root, args.require_typed,
-                                   args.require_partial, args.sdist_stubs)
+                                   args.require_partial, args.sdist_stubs, args.sdist_tree)
     except (OSError, zipfile.BadZipFile, ValueError, RuntimeError, EOFError, zlib.error,
             tarfile.TarError, OverflowError) as exc:
         print(ascii(str(exc)), file=sys.stderr)
@@ -913,6 +956,8 @@ def main():
             print("Partial stub checks:", result["partial_checked"])
         if args.sdist:
             print("Source checks:", result["sdist_checked"])
+        if args.sdist_tree:
+            print("Source tree checks:", result["sdist_tree_checked"])
         if args.sdist_stubs:
             print("Source stub checks:", result["sdist_stubs_checked"])
         print("Checked:", result["checked"], "Unresolved:", result["unresolved"],
