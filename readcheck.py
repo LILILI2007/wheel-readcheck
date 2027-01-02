@@ -709,6 +709,85 @@ def check_partial(wheel, info, members, packages, report):
             target=target, rule=rule, alternatives=[]))
 
 
+def inspect_vite(filename, root, manifest=".vite/manifest.json", entries=()):
+    """Check a Vite client manifest using installed wheel paths only."""
+    def path(value):
+        if (not isinstance(value, str) or "\\" in value or "\0" in value or
+                any(p in ("", ".", "..") for p in value.split("/"))):
+            raise ValueError("Expected a relative Vite output path")
+        return value
+
+    def unique(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("Duplicate Vite manifest key")
+            obj[key] = value
+        return obj
+
+    base = path(root.removesuffix("/")) + "/"
+    source = base + path(manifest)
+    findings = []
+    report = dict(manifest=source, chunks=0, checked=0, findings=findings)
+    budget = 8 * 1024 * 1024
+
+    def finding(chunk, field, rule, target, alternatives):
+        nonlocal budget
+        budget -= len(chunk or "") + len(target) + sum(map(len, alternatives)) + 128
+        if budget < 0:
+            raise ValueError("Too many Vite diagnostics")
+        findings.append(dict(chunk=chunk, field=field, target=target,
+                             rule=rule, alternatives=alternatives))
+
+    with zipfile.ZipFile(filename) as wheel:
+        _, members = wheel_layout(wheel)
+        folded = case_index(members)
+
+        def check(target, chunk, field):
+            report["checked"] += 1
+            if target in members:
+                return True
+            alternatives = folded.get(target.casefold(), [])
+            finding(chunk, field, "vite-case" if alternatives else "vite-missing",
+                    target, alternatives)
+            return False
+
+        if not check(source, None, "manifest"):
+            return report
+        if members[source].file_size > 4 * 1024 * 1024:
+            raise ValueError("Vite manifest exceeds 4 MiB")
+        try:
+            data = json.loads(wheel.read(members[source]).decode("utf8"), object_pairs_hook=unique)
+        except RecursionError as exc:
+            raise ValueError("Vite manifest nesting too deep") from exc
+    if not isinstance(data, dict) or not data:
+        raise ValueError("Expected a nonempty Vite client manifest")
+    report["chunks"] = len(data)
+
+    def reference(key, chunk, field):
+        if not isinstance(key, str) or not key:
+            raise ValueError("Expected a Vite manifest key")
+        if key not in data:
+            finding(chunk, field, "vite-key-missing", key, [])
+
+    for key in sorted(set(entries)):
+        reference(key, None, "entry")
+    for key, chunk in data.items():
+        if not key or not isinstance(chunk, dict):
+            raise ValueError("Invalid Vite chunk")
+        check(base + path(chunk.get("file")), key, "file")
+        for field in ("css", "assets", "imports", "dynamicImports"):
+            values = chunk.get(field, [])
+            if not isinstance(values, list):
+                raise ValueError("Expected a list for " + field)
+            for value in values:
+                if field in ("css", "assets"):
+                    check(base + path(value), key, field)
+                else:
+                    reference(value, key, field)
+    return report
+
+
 def inspect_jinja(filename, root, entries, static=None):
     """Follow default Jinja loader references without importing or rendering the app."""
     try:
@@ -939,6 +1018,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", metavar="ARCHIVE")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--vite-root", metavar="DIR", help="installed Vite output directory")
+    parser.add_argument("--vite-manifest", metavar="PATH", help="manifest relative to --vite-root")
+    parser.add_argument("--vite-entry", action="append", metavar="KEY",
+                        help="require a Vite manifest key (repeatable)")
     modes.add_argument("--jinja-root", metavar="DIR",
                        help="follow Jinja references under an installed wheel directory")
     parser.add_argument("--flask-static", metavar="DIR",
@@ -982,6 +1065,21 @@ def main():
             parser.error("--flask-static requires --jinja-root")
         if args.jinja_entry and args.jinja_root is None:
             parser.error("--jinja-entry requires --jinja-root")
+        if args.vite_root is None and (args.vite_manifest is not None or args.vite_entry):
+            parser.error("--vite-manifest and --vite-entry require --vite-root")
+        if args.vite_root is not None:
+            if args.require_typed or args.require_partial or args.require_reads:
+                parser.error("use --vite-root separately from Python checks")
+            manifest = ".vite/manifest.json" if args.vite_manifest is None else args.vite_manifest
+            result = inspect_vite(args.wheel, args.vite_root, manifest, args.vite_entry or [])
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                for row in result["findings"]:
+                    print(row["rule"], ascii(row["chunk"]), row["field"],
+                          ascii(row["target"]), ascii(row["alternatives"]))
+                print("Chunks:", result["chunks"], "File checks:", result["checked"])
+            return int(bool(result["findings"]))
         if args.jinja_root is not None:
             if args.require_typed or args.require_partial or args.require_reads or not args.jinja_entry:
                 parser.error("use --jinja-root with --jinja-entry and optionally --json")

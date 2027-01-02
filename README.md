@@ -34,6 +34,35 @@ Add the file to the package data in your build configuration, rebuild and
 rerun. For a case finding, compare the spelling against the alternatives
 listed in the wheel. Case-sensitive hosts may fail even if local tests pass.
 
+## Check a Vite client build
+
+A wheel can contain JS and CSS while omitting a hidden manifest, a lazy
+chunk or a font. Build with `vite build --manifest`, include the output
+in the wheel, then pass the installed output directory to Readcheck.
+
+```sh
+python -I readcheck.py dist/example-1.0-py3-none-any.whl --vite-root pkg/static/dist --vite-entry index.html --json
+```
+
+By default the manifest is `.vite/manifest.json` beneath that directory.
+For a custom name add `--vite-manifest bundle.json`. Repeat `--vite-entry`
+to require specific keys used by your backend. This checks key presence
+regardless of the isEntry flag. All chunks are checked even without entries.
+
+* Exit 0 means every declared file, css and assets path exists with exact
+  case and all imports and dynamicImports point to manifest keys.
+* Exit 1 reports missing keys, missing files (including the manifest)
+  or case differences. JSON includes the manifest path, chunk count,
+  file check count including repeated paths, and findings by chunk and field.
+* Exit 2 covers invalid input such as empty manifests, duplicate keys,
+  unsafe paths, manifests over 4 MiB or excessive diagnostic output.
+
+If the manifest is missing, explicitly package the hidden .vite directory.
+For a missing hashed file, rebuild and package the entire assets directory
+from the same build. See the [Vite client manifest format](https://vite.dev/guide/backend-integration).
+This mode needs no Node installation. It checks paths only, without
+checking file contents, SSR manifests, URLs in CSS or undeclared files.
+
 ## Check Jinja templates
 
 A wheel can ship index.html but omit a nested include, causing a

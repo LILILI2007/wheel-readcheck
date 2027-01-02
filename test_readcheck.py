@@ -28,6 +28,39 @@ def build(folder, code, extras=None):
     return wheel
 
 
+class ViteTests(unittest.TestCase):
+    def scan(self, content=None, files=(), **options):
+        from readcheck import inspect_vite
+        extras = {"pkg/dist/" + name: b"" for name in files}
+        if content is not None:
+            extras["pkg/dist/" + options.get("manifest", ".vite/manifest.json")] = content
+        with tempfile.TemporaryDirectory() as folder:
+            return inspect_vite(build(folder, "", extras), "pkg/dist/", **options)
+
+    def test_outputs(self):
+        data = {"app": dict(file="a.js", css=["a.css"], assets=["font.woff2"],
+                            imports=["lib"], dynamicImports=["lazy"]),
+                "lib": dict(file="lib.js", imports=["app"])}
+        result = self.scan(json.dumps(data), ["a.js", "A.css", "lib.js"], entries=["app", "bad"])
+        self.assertEqual(result["checked"], 5)
+        self.assertEqual([(r["rule"], r["target"]) for r in result["findings"]], [
+            ("vite-key-missing", "bad"), ("vite-case", "pkg/dist/a.css"),
+            ("vite-missing", "pkg/dist/font.woff2"), ("vite-key-missing", "lazy")])
+        self.assertEqual(result["findings"][1]["alternatives"], ["pkg/dist/A.css"])
+
+    def test_manifest(self):
+        self.assertEqual(self.scan()["findings"][0]["field"], "manifest")
+        result = self.scan('{"x":{"file":"a.js"}}', ["a.js"], manifest="bundle.json")
+        self.assertFalse(result["findings"])
+
+    def test_invalid(self):
+        for data in ("", "{}", "[]", b"\\xff", '{"a":{}}', '{"a":{"file":"../a"}}',
+                     '{"a":{"file":"a","file":"b"}}', '{"a":{"file":"a","css":"a"}}',
+                     '{"a":{"file":"a","imports":[{}]}}', " " * (4 * 1024 * 1024 + 1)):
+            with self.assertRaises(ValueError):
+                self.scan(data)
+
+
 class Scripts(unittest.TestCase):
     def check(self, entries, files=None, names=("Go",)):
         from readcheck import inspect_scripts
