@@ -71,6 +71,24 @@ No rendering occurs. Even references in inactive branches are checked,
 and cycles terminate without diagnosing recursive rendering. Install
 Jinja before running the unit suite to include the template tests.
 
+### Check Flask static files
+
+A page may render while its JavaScript returns 404. Add the installed
+static directory to the Jinja check. Flask itself is unnecessary.
+
+~~~sh
+python -I readcheck.py dist/example-1.0-py3-none-any.whl --jinja-root pkg/templates --jinja-entry index.html --flask-static pkg/static --json
+~~~
+
+For {{ url_for('static', filename='js/demo.js') }} the expected file is
+pkg/static/js/demo.js. The assets count covers literal static references,
+also included in checked. Look for static-missing and static-case findings
+(exit 1). Dynamic endpoints or unresolved static filenames give exit 2.
+Use relative filenames with forward slashes. This assumes the default
+Flask url_for function and static endpoint. Blueprint endpoints, aliases,
+hardcoded URLs, CSS imports and references inside scripts are outside
+the check. A zero assets count means no literal static files were checked.
+
 ## Check installed command targets
 
 A wheel can install successfully and create a launcher even when its

@@ -709,18 +709,27 @@ def check_partial(wheel, info, members, packages, report):
             target=target, rule=rule, alternatives=[]))
 
 
-def inspect_jinja(filename, root, entries):
+def inspect_jinja(filename, root, entries, static=None):
     """Follow default Jinja loader references without importing or rendering the app."""
     try:
         from jinja2 import Environment, TemplateSyntaxError, nodes
     except ImportError as exc:
         raise ValueError("Install Jinja2 3.1 for --jinja-root") from exc
 
-    root = root.removesuffix("/")
-    if not entries or "\\" in root or any(p in ("", ".", "..") for p in root.split("/")):
-        raise ValueError("Expected an installed directory and at least one template entry")
+    def directory(value):
+        value = value.removesuffix("/")
+        if "\\" in value or any(p in ("", ".", "..") for p in value.split("/")):
+            raise ValueError("Expected an installed directory")
+        return value
+
+    root = directory(root)
+    if not entries:
+        raise ValueError("Expected at least one template entry")
     env = Environment()
     report = dict(templates=0, checked=0, dynamic=[], findings=[])
+    if static is not None:
+        static = directory(static)
+        report["assets"] = 0
     pending = deque()
     seen = set()
     budget = 32 * 1024 * 1024
@@ -728,16 +737,18 @@ def inspect_jinja(filename, root, entries):
         _, members = wheel_layout(wheel)
         folded = case_index(members)
 
-        def follow(source, line, choices, optional=False):
+        def follow(source, line, choices, optional=False, asset=False):
             report["checked"] += 1
             targets = []
             for name in choices:
                 parts = name.split("/")
                 if "\\" in name or ".." in parts or "\0" in name:
                     raise ValueError("Unsupported Jinja template path " + ascii(name))
-                target = root + "/" + "/".join(p for p in parts if p not in ("", "."))
+                if asset and any(p in ("", ".") for p in parts):
+                    raise ValueError("Expected a relative static filename")
+                target = (static if asset else root) + "/" + "/".join(p for p in parts if p not in ("", "."))
                 if target in members:
-                    if target not in seen:
+                    if not asset and target not in seen:
                         seen.add(target)
                         pending.append(target)
                     return
@@ -745,7 +756,7 @@ def inspect_jinja(filename, root, entries):
             if not optional:
                 alternatives = sorted({p for name in targets for p in folded.get(name.casefold(), [])})
                 report["findings"].append(dict(source=source, line=line, targets=targets,
-                    rule="template-case" if alternatives else "template-missing",
+                    rule=("static" if asset else "template") + ("-case" if alternatives else "-missing"),
                     alternatives=alternatives))
 
         for name in sorted(set(entries)):
@@ -772,6 +783,21 @@ def inspect_jinja(filename, root, entries):
                         report["dynamic"].append(dict(source=path, line=ref.lineno))
                         continue
                     follow(path, ref.lineno, [v.value for v in values], include and ref.ignore_missing)
+                if static is not None:
+                    for call in tree.find_all(nodes.Call):
+                        if not isinstance(call.node, nodes.Name) or call.node.name != "url_for":
+                            continue
+                        kwargs = {kw.key: kw.value for kw in call.kwargs}
+                        endpoint = call.args[0] if call.args else kwargs.get("endpoint")
+                        if isinstance(endpoint, nodes.Const) and endpoint.value != "static":
+                            continue
+                        name = kwargs.get("filename")
+                        if (not isinstance(endpoint, nodes.Const) or
+                                not isinstance(name, nodes.Const) or not isinstance(name.value, str)):
+                            report["dynamic"].append(dict(source=path, line=call.lineno))
+                            continue
+                        report["assets"] += 1
+                        follow(path, call.lineno, [name.value], asset=True)
             except TemplateSyntaxError as exc:
                 raise ValueError(f"Template syntax error in {path!a} at line {exc.lineno}") from exc
             except RecursionError as exc:
@@ -915,6 +941,8 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--jinja-root", metavar="DIR",
                        help="follow Jinja references under an installed wheel directory")
+    parser.add_argument("--flask-static", metavar="DIR",
+                        help="check Flask static URL filenames under DIR with --jinja-root")
     parser.add_argument("--jinja-entry", action="append", metavar="NAME",
                         help="template name relative to --jinja-root (repeatable)")
     modes.add_argument("--require-script", action="append", metavar="COMMAND",
@@ -950,12 +978,14 @@ def main():
             parser.error("--sdist-stubs requires --sdist")
         if args.source_root is not None and not args.sdist:
             parser.error("--source-root requires --sdist")
+        if args.flask_static is not None and args.jinja_root is None:
+            parser.error("--flask-static requires --jinja-root")
         if args.jinja_entry and args.jinja_root is None:
             parser.error("--jinja-entry requires --jinja-root")
         if args.jinja_root is not None:
             if args.require_typed or args.require_partial or args.require_reads or not args.jinja_entry:
                 parser.error("use --jinja-root with --jinja-entry and optionally --json")
-            result = inspect_jinja(args.wheel, args.jinja_root, args.jinja_entry)
+            result = inspect_jinja(args.wheel, args.jinja_root, args.jinja_entry, args.flask_static)
             if args.json:
                 print(json.dumps(result, indent=2))
             else:
@@ -964,6 +994,8 @@ def main():
                           ascii(row["targets"]), ascii(row["alternatives"]))
                 for row in result["dynamic"]:
                     print("dynamic", ascii(row["source"]), row["line"])
+                if "assets" in result:
+                    print("Static references:", result["assets"])
                 print("Templates:", result["templates"], "Checks:", result["checked"])
             return 2 if result["dynamic"] else int(bool(result["findings"]))
         if args.require_script:

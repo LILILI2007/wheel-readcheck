@@ -644,6 +644,27 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual(row, dict(source="pkg/t/m", line=2, rule="template-case",
                                    targets=["pkg/t/sub/item"], alternatives=["pkg/t/sub/Item"]))
 
+    def test_static(self):
+        files = {"a": "{% extends 'base' %}", "base": """
+            {{ url_for('static', filename='js/app.js', v=1) }}
+            {{ url_for(endpoint='static', filename='app.css') }}
+            {{ url_for('static', filename='absent') }}
+            {{ url_for('index', filename=dynamic) }}""",
+                 "assets/js/app.js": b"\\xff", "assets/App.css": ""}
+        args = ("--jinja-entry", "a")
+        self.assertNotIn("assets", self.check(files, 0, *args))
+        report = self.check(files, 1, *args, "--flask-static", "pkg/t/assets/")
+        self.assertEqual(report["templates"], 2)
+        self.assertEqual(report["assets"], 3)
+        self.assertEqual([f["rule"] for f in report["findings"]], ["static-case", "static-missing"])
+
+    def test_static_incomplete(self):
+        args = ("--jinja-entry", "a", "--flask-static", "pkg/static")
+        for call in ("'static', filename=x", "target", "'static', **params"):
+            report = self.check({"a": "{{ url_for(" + call + ") }}"}, 2, *args)
+            self.assertEqual(len(report["dynamic"]), 1)
+        self.assertIsNone(self.check({"a": "{{ url_for('static', filename='../x') }}"}, 2, *args))
+
     def test_optional_and_fallback(self):
         self.check({"a": "{% include 'opt' ignore missing %}"}, 0, "--jinja-entry", "a")
         report = self.check({"a": "{% include ['x', 'y'] %}"}, 1, "--jinja-entry", "a")
