@@ -46,18 +46,27 @@ python -I readcheck.py dist/example-1.0-py3-none-any.whl --alembic-root pkg/migr
 
 Use the full revision ID from your release sources. Without a pinned
 head, dropping the last revision may leave a valid but outdated chain.
-Repeat the optional head flag for branches. Additional heads are allowed.
+Repeat the optional head flag for branches. Additional heads are allowed by default.
+If deployment uses a single unqualified `alembic upgrade head`, add
+`--alembic-single-head` to reject a fork and list the conflicting IDs.
+For example, if two migrations share a parent, package their merge
+revision too. Projects intentionally deploying multiple heads can omit
+the flag.
 JSON reports the number of distinct revisions, heads and findings.
 
 * Exit 0 means the declared graph passed the checks.
 * Exit 1 flags missing env.py, no revision scripts, missing parents,
-  duplicate revision IDs, cycles or an expected ID absent from the heads.
+  duplicate IDs or branch labels, missing dependencies, cycles, missing
+  expected heads or multiple heads in single-head mode.
 * Exit 2 signals invalid input or incomplete analysis, including unsupported
   declarations and limits of 2 MiB per script and 32 MiB total.
 
 This reads direct versions/*.py files with conventional module-level
 literal revision and down_revision assignments, including annotations
-and merge tuples. Non-null depends_on declarations are unsupported.
+and merge tuples. Literal depends_on references
+can name full revision IDs or declared branch labels. Dependency edges
+affect cycle detection without removing a head. Use literal strings,
+lists or tuples for these names. Computed metadata is unsupported.
 The scan never runs scripts. It cannot evaluate runtime changes, check
 alembic.ini, resolve custom version locations or validate SQL. Include
 env.py and the complete versions directory in package data, rebuild,

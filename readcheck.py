@@ -722,28 +722,32 @@ def migration_ids(data, path):
             else:
                 continue
             if not isinstance(target, ast.Name) or target.id not in (
-                    "revision", "down_revision", "depends_on"):
+                    "revision", "down_revision", "depends_on", "branch_labels"):
                 continue
             if target.id in values:
                 raise ValueError
             values[target.id] = ast.literal_eval(node.value)
         rev = values["revision"]
-        parents = values["down_revision"]
-        if values.get("depends_on") is not None:
+        if not isinstance(rev, str) or not rev:
             raise ValueError
-        if parents is None:
-            parents = ()
-        elif isinstance(parents, str):
-            parents = (parents,)
-        if not isinstance(parents, (tuple, list)) or not all(
-                isinstance(v, str) and v for v in (rev, *parents)):
-            raise ValueError
-        return rev, tuple(parents)
+
+        def names(value):
+            if value is None:
+                return ()
+            if isinstance(value, str):
+                value = (value,)
+            if not isinstance(value, (tuple, list)) or not all(
+                    isinstance(v, str) and v for v in value):
+                raise ValueError
+            return tuple(value)
+
+        return (rev, names(values["down_revision"]), names(values.get("depends_on")),
+                names(values.get("branch_labels")))
     except (KeyError, ValueError, TypeError, RecursionError, SyntaxError) as exc:
         raise ValueError(f"Unsupported migration declarations in {path!a}") from exc
 
 
-def inspect_alembic(filename, root, required=()):
+def inspect_alembic(filename, root, required=(), single=False):
     from graphlib import CycleError, TopologicalSorter
 
     root = root.removesuffix("/")
@@ -753,6 +757,8 @@ def inspect_alembic(filename, root, required=()):
     prefix = root + "/versions/"
     findings = []
     revisions = {}
+    dependencies = {}
+    labels = {}
     sources = {}
     budget = 32 * 1024 * 1024
     with zipfile.ZipFile(filename) as wheel:
@@ -769,22 +775,40 @@ def inspect_alembic(filename, root, required=()):
             if item.file_size > min(budget, 2 * 1024 * 1024):
                 raise ValueError("Migration scan limit exceeded")
             budget -= item.file_size
-            rev, parents = migration_ids(wheel.read(item), path)
+            rev, parents, deps, branches = migration_ids(wheel.read(item), path)
             if rev in revisions:
                 findings.append(dict(rule="duplicate-revision", source=path, target=rev))
                 continue
             sources[rev] = path
             revisions[rev] = parents
+            dependencies[rev] = deps
+            for label in sorted(set(branches)):
+                if label in labels:
+                    findings.append(dict(rule="duplicate-label", source=path, target=label))
+                labels[label] = rev
     if not revisions:
         findings.append(dict(rule="missing-revisions", source=None, target=prefix))
+    for label in sorted(labels.keys() & revisions.keys()):
+        findings.append(dict(rule="duplicate-label", source=sources[labels[label]], target=label))
     heads = set(revisions)
+    graph = {}
     for rev, parents in revisions.items():
         heads.difference_update(parents)
         for parent in parents:
             if parent not in revisions:
                 findings.append(dict(rule="missing-parent", source=sources[rev], target=parent))
+        # Dependencies affect upgrade order but only down_revision consumes a head.
+        graph[rev] = list(parents)
+        for dep in dependencies[rev]:
+            target = labels.get(dep, dep)
+            if target not in revisions:
+                findings.append(dict(rule="missing-dependency", source=sources[rev], target=dep))
+            else:
+                graph[rev].append(target)
+    if single and len(heads) > 1:
+        findings.append(dict(rule="multiple-heads", source=None, target=sorted(heads)))
     try:
-        TopologicalSorter(revisions).prepare()
+        TopologicalSorter(graph).prepare()
     except CycleError as exc:
         cycle = exc.args[1]
         findings.append(dict(rule="revision-cycle", source=sources[cycle[0]], target=cycle))
@@ -1103,6 +1127,8 @@ def main():
     parser.add_argument("wheel", metavar="ARCHIVE")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--alembic-root", metavar="DIR", help="installed Alembic script directory")
+    parser.add_argument("--alembic-single-head", action="store_true",
+                        help="reject multiple Alembic heads for upgrade head deployments")
     parser.add_argument("--alembic-head", action="append", metavar="ID",
                         help="require a specific Alembic head (repeatable)")
     modes.add_argument("--vite-root", metavar="DIR", help="installed Vite output directory")
@@ -1154,12 +1180,13 @@ def main():
             parser.error("--jinja-entry requires --jinja-root")
         if args.vite_root is None and (args.vite_manifest is not None or args.vite_entry):
             parser.error("--vite-manifest and --vite-entry require --vite-root")
-        if args.alembic_head and args.alembic_root is None:
-            parser.error("--alembic-head requires --alembic-root")
+        if (args.alembic_head or args.alembic_single_head) and args.alembic_root is None:
+            parser.error("Alembic head checks require --alembic-root")
         if args.alembic_root is not None:
             if args.require_typed or args.require_partial or args.require_reads:
                 parser.error("use --alembic-root separately from Python checks")
-            result = inspect_alembic(args.wheel, args.alembic_root, args.alembic_head or [])
+            result = inspect_alembic(args.wheel, args.alembic_root, args.alembic_head or [],
+                                      args.alembic_single_head)
             if args.json:
                 print(json.dumps(result, indent=2))
             else:

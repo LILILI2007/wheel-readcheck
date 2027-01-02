@@ -29,13 +29,13 @@ def build(folder, code, extras=None):
 
 
 class MigrationTests(unittest.TestCase):
-    def scan(self, files, heads=(), env=True):
+    def scan(self, files, heads=(), env=True, single=False):
         from readcheck import inspect_alembic
         extras = {"pkg/m/versions/" + name + ".py": data for name, data in files.items()}
         if env:
             extras["pkg/m/env.py"] = "raise RuntimeError()"
         with tempfile.TemporaryDirectory() as folder:
-            return inspect_alembic(build(folder, "", extras), "pkg/m/", heads)
+            return inspect_alembic(build(folder, "", extras), "pkg/m/", heads, single)
 
     def test_merge(self):
         files = {"base": "revision: str='a'; down_revision=None; raise RuntimeError()",
@@ -60,9 +60,26 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual([f["rule"] for f in result["findings"]],
                          ["duplicate-revision", "revision-cycle"])
 
+    def test_dependent_heads(self):
+        files = {"a": "revision='a'; down_revision=None; branch_labels=('auth',)",
+                 "b": "revision='b'; down_revision=None; depends_on='auth'"}
+        self.assertFalse(self.scan(files, ["a", "b"])["findings"])
+        result = self.scan(files, single=True)
+        self.assertEqual(result["findings"], [
+            dict(rule="multiple-heads", source=None, target=["a", "b"])])
+        files["a"] += "; depends_on=['b', 'other']"
+        self.assertEqual([r["rule"] for r in self.scan(files)["findings"]],
+                         ["missing-dependency", "revision-cycle"])
+
+    def test_label_collision(self):
+        files = {"a": "revision='a'; down_revision=None; branch_labels='shared'",
+                 "b": "revision='b'; down_revision=None; branch_labels=('shared','a')"}
+        result = self.scan(files)
+        self.assertEqual([r["target"] for r in result["findings"]], ["shared", "a"])
+
     def test_unsupported(self):
         for data in ("", "?", "revision=get_id(); down_revision=None",
-                     "revision='x'; down_revision=None; depends_on='z'",
+                     "revision='x'; down_revision=None; depends_on=compute()",
                      "revision='x'; down_revision=[1]", "revision='a'; revision='b'; down_revision=None"):
             with self.assertRaises(ValueError):
                 self.scan({"a": data})
