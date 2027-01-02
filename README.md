@@ -34,6 +34,31 @@ Add the file to the package data in your build configuration, rebuild and
 rerun. For a case finding, compare the spelling against the alternatives
 listed in the wheel. Case-sensitive hosts may fail even if local tests pass.
 
+## Check a Django migration package
+
+A wheel can ship 0001_initial.py but omit migrations/__init__.py.
+Django can then skip the app during migrate, leaving tables absent
+even when the command exits successfully. Pass the actual dotted
+migration package, including any override from MIGRATION_MODULES.
+
+~~~sh
+python -I readcheck.py dist/example-1.0-py3-none-any.whl --django-migrations pkg.migrations --django-require 0001_initial --json
+~~~
+
+Repeat --django-require for specific module names without .py. Exit 1
+flags a missing package marker, no candidate modules or missing required
+names. JSON lists candidate modules even if the marker is missing and
+suggests differently cased paths. Exit 0 means the selected paths passed.
+Invalid package or module arguments give exit 2.
+
+Use this for populated, source-based migration packages. Direct .py
+modules count except names starting with _ or ~, dotted filenames and
+modules shadowed by a same-named package. A helper file can count too,
+so pin the names your release requires. This checks layout only. It
+does not import Django, validate Migration classes or evaluate settings.
+Include the package marker and migration files in the build, then verify
+the resulting schema on a disposable database.
+
 ## Check packaged Alembic migrations
 
 An editable install can hide a missing migration directory. Check the

@@ -709,6 +709,42 @@ def check_partial(wheel, info, members, packages, report):
             target=target, rule=rule, alternatives=[]))
 
 
+def inspect_django(filename, package, required=()):
+    """Check the conventional Python source layout used by Django's migration loader."""
+    def visible(name):
+        return (bool(name) and name[0] not in "_~" and
+                not any(c in name for c in (".", "/", "\\", "\0")))
+
+    if not all(part.isidentifier() for part in package.split(".")):
+        raise ValueError("Expected a dotted Django migration package")
+    if not all(visible(name) for name in required):
+        raise ValueError("Expected a discoverable migration module name without .py")
+    prefix = package.replace(".", "/") + "/"
+    with zipfile.ZipFile(filename) as wheel:
+        _, members = wheel_layout(wheel)
+    folded = case_index(members)
+    findings = []
+
+    def missing(rule, target):
+        findings.append(dict(rule=rule, target=target, alternatives=folded.get(target.casefold(), [])))
+
+    marker = prefix + "__init__.py"
+    if marker not in members:
+        missing("missing-migration-marker", marker)
+    modules = set()
+    for path in members:
+        if not path.startswith(prefix) or not path.endswith(".py"):
+            continue
+        name = path[len(prefix):-3]
+        if visible(name) and prefix + name + "/__init__.py" not in members:
+            modules.add(name)
+    if not modules:
+        missing("no-migration-modules", prefix)
+    for name in sorted(set(required) - modules):
+        missing("missing-migration-module", prefix + name + ".py")
+    return dict(package=package, modules=sorted(modules), findings=findings)
+
+
 def migration_ids(data, path):
     """Read conventional module-level declarations without loading a revision."""
     values = {}
@@ -1126,6 +1162,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", metavar="ARCHIVE")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--django-migrations", metavar="PACKAGE",
+                       help="check a populated Django migrations package in a wheel")
+    parser.add_argument("--django-require", action="append", metavar="NAME",
+                        help="require a migration module by name without .py (repeatable)")
     modes.add_argument("--alembic-root", metavar="DIR", help="installed Alembic script directory")
     parser.add_argument("--alembic-single-head", action="store_true",
                         help="reject multiple Alembic heads for upgrade head deployments")
@@ -1182,6 +1222,19 @@ def main():
             parser.error("--vite-manifest and --vite-entry require --vite-root")
         if (args.alembic_head or args.alembic_single_head) and args.alembic_root is None:
             parser.error("Alembic head checks require --alembic-root")
+        if args.django_require and args.django_migrations is None:
+            parser.error("--django-require needs --django-migrations")
+        if args.django_migrations is not None:
+            if args.require_typed or args.require_partial or args.require_reads:
+                parser.error("use --django-migrations separately from Python checks")
+            result = inspect_django(args.wheel, args.django_migrations, args.django_require or [])
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                for row in result["findings"]:
+                    print(row["rule"], ascii(row["target"]), ascii(row["alternatives"]))
+                print("Migration modules:", len(result["modules"]))
+            return int(bool(result["findings"]))
         if args.alembic_root is not None:
             if args.require_typed or args.require_partial or args.require_reads:
                 parser.error("use --alembic-root separately from Python checks")

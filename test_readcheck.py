@@ -28,6 +28,36 @@ def build(folder, code, extras=None):
     return wheel
 
 
+class DjangoTests(unittest.TestCase):
+    def scan(self, names, required=(), package="pkg.migrations"):
+        from readcheck import inspect_django
+        extras = {"pkg/migrations/" + name: "raise RuntimeError()" for name in names}
+        with tempfile.TemporaryDirectory() as folder:
+            return inspect_django(build(folder, "", extras), package, required)
+
+    def test_marker(self):
+        result = self.scan(["0001_initial.py", "__Init__.py"])
+        self.assertEqual(result["findings"], [dict(rule="missing-migration-marker",
+                         target="pkg/migrations/__init__.py",
+                         alternatives=["pkg/migrations/__Init__.py"])])
+        self.assertFalse(self.scan(["__init__.py", "0001_initial.py"], ["0001_initial"])["findings"])
+
+    def test_exclusions(self):
+        files = ["__init__.py", "_helpers.py", "~backup.py", "a.b.py", "sub/001.py",
+                 "hidden/__init__.py", "hidden.py", "001.txt"]
+        result = self.scan(files, ["001"])
+        self.assertEqual(result["modules"], [])
+        self.assertEqual([r["rule"] for r in result["findings"]],
+                         ["no-migration-modules", "missing-migration-module"])
+
+    def test_bad_names(self):
+        for name in ["../a", "_foo", "001.py", ""]:
+            with self.assertRaises(ValueError):
+                self.scan([], [name])
+        with self.assertRaises(ValueError):
+            self.scan([], package="pkg/migrations")
+
+
 class MigrationTests(unittest.TestCase):
     def scan(self, files, heads=(), env=True, single=False):
         from readcheck import inspect_alembic
